@@ -31,16 +31,29 @@ def cache_path(clip_path):
     return os.path.join(_thumb_dir(), h + '.jpg')
 
 
+# data URI 内存缓存：列表每次重建（打标/筛选/换视频）都要取全部行的缩略图，
+# 逐行读盘 + base64 在高分屏大列表上会明显拖慢点击响应。键 = 缓存文件路径
+# （已含 clip 的 mtime+size，片段重切自然换键），值 = 拼好的 data URI。
+_URI_CACHE = {}
+
+
 def uri(clip_path):
     """读缓存并转 data URI；未命中返回 None（不触发解码）。"""
     fp = cache_path(clip_path)
-    if not fp or not os.path.exists(fp):
+    if not fp:
+        return None
+    hit = _URI_CACHE.get(fp)
+    if hit is not None:
+        return hit
+    if not os.path.exists(fp):
         return None
     try:
         with open(fp, 'rb') as f:
-            return 'data:image/jpeg;base64,' + base64.b64encode(f.read()).decode()
+            data = 'data:image/jpeg;base64,' + base64.b64encode(f.read()).decode()
     except OSError:
         return None
+    _URI_CACHE[fp] = data
+    return data
 
 
 def ensure(clip_path):
@@ -71,7 +84,9 @@ def ensure(clip_path):
     finally:
         cap.release()
     fp = cache_path(clip_path)
+    data = 'data:image/jpeg;base64,' + base64.b64encode(buf.tobytes()).decode()
     if fp:
+        _URI_CACHE[fp] = data
         try:
             os.makedirs(_thumb_dir(), exist_ok=True)
             tmp = fp + '.tmp'
@@ -80,4 +95,4 @@ def ensure(clip_path):
             os.replace(tmp, fp)  # 原子落盘：多标签页并发写同一片段也不会读到半截文件
         except OSError:
             pass
-    return 'data:image/jpeg;base64,' + base64.b64encode(buf.tobytes()).decode()
+    return data

@@ -1514,7 +1514,12 @@ def main_page():
         # 名单落盘），进球多时可达数百 ms；同步跑会冻结事件循环，连累所有标签页
         _, status = await run.io_bound(
             detection.clip_action, "set_person", idx, video_path=vp, person=name)
-        _refresh_result_cards_soon()
+        # 有筛选/搜索时可见性可能变化，退回整表重建保证显示正确；
+        # 否则只改本行 chip（整表重建是"选人物卡一下"的主因）
+        if _list_filter.get("mode") not in (None, 'all') or (_list_filter.get("q") or ''):
+            _refresh_result_cards_soon()
+        else:
+            _update_person_local(idx, name)
         _set_status(status, 'info')
 
     def _on_person_clip(idx):
@@ -1682,6 +1687,22 @@ def main_page():
             p = c.get("person")
             if p:
                 person_counts[p] = person_counts.get(p, 0) + 1
+        # 得分：只统计 √ 片段（得分本身也是"进了"的表达，× 不算）
+        _person_points = {}
+        _team_points = 0
+        for c in _clips:
+            if _eff_mark(c) != "keep":
+                continue
+            try:
+                _p = int(c.get("points") or 0)
+            except (TypeError, ValueError):
+                _p = 0
+            if _p <= 0:
+                continue
+            _team_points += _p
+            _who = c.get("person")
+            if _who:
+                _person_points[_who] = _person_points.get(_who, 0) + _p
         n_person = sum(person_counts.values())
         n_pending = len(_clips) - n_keep - n_reject
         if n_keep:
@@ -1703,7 +1724,68 @@ def main_page():
             'person_counts': person_counts, 'n_person': n_person,
             'person_colors': _person_color_map(_clips), 'export_hint': _hint,
             'n_total': len(_clips),
+            'team_points': _team_points, 'person_points': _person_points,
         }
+
+    def _sync_person_options(st):
+        """人物筛选下拉选项：'' = 全部 / 仅已分类 / 各人物（带计数）/ 全局名单其他场次人物。"""
+        try:
+            _opts = {'': '全部人物'}
+            if st['person_counts'] and st['n_person'] < st['n_total']:
+                _opts[detection.PERSON_FILTER_CLASSIFIED] = f'仅已分类（{st["n_person"]}）'
+            _opts.update({p: f'{p}（{n}）' for p, n in sorted(st['person_counts'].items())})
+            for p in state.load_persons():
+                if p and p not in _opts:
+                    _opts[p] = p
+            _cur = hl_person_select.value
+            if _cur not in _opts:
+                hl_person_select.set_value('')
+            hl_person_select.set_options(_opts, value=hl_person_select.value)
+        except Exception:
+            pass
+
+    def _update_person_local(idx, name):
+        """只更新该行的人物 chip + 统计/筛选选项，不整表重建。
+
+        整表重建（700+ 元素、约 200KB 缩略图）是"选定人物"点击卡顿的主因；
+        人物变化只影响这一行的 chip 与计数，其余行元素无需销毁重建。
+        """
+        clips = _cards_clips()
+        w = _card_widgets.get(idx)
+        if w is not None and 'person' in w and 0 <= idx < len(clips):
+            _pc = _person_color_map(clips).get(name) if name else None
+            try:
+                w['person'].set_text(f'👤 {name}' if name else '👤 分类')
+                w['person'].style(
+                    f'color: {_pc[0] if _pc else "var(--text-tertiary)"}; '
+                    f'border: 1px solid {_pc[0] if _pc else "var(--border-subtle)"}; '
+                    f'background: {_pc[1] if _pc else "transparent"}; '
+                    'min-height: 0; height: 18px; padding: 0 6px; '
+                    'flex: 0 1 auto; max-width: 88px; overflow: hidden; '
+                    'text-overflow: ellipsis; white-space: nowrap; '
+                    'position: relative; z-index: 2;')
+            except Exception:
+                pass
+        st = _stats_payload()
+        _fill_stat_row(st)
+        _sync_person_options(st)
+        _sync_inspector()
+
+    def _update_points_local(idx, pts):
+        """只更新该行的得分徽标 + 统计，不整表重建。"""
+        w = _card_widgets.get(idx)
+        if w is not None and 'pts' in w:
+            try:
+                if pts:
+                    w['pts'].set_text(f'{int(pts)}分')
+                    w['pts'].classes(remove='hidden')
+                else:
+                    w['pts'].set_text('')
+                    w['pts'].classes(add='hidden')
+            except Exception:
+                pass
+        _fill_stat_row()
+        _sync_inspector()
 
     def _fill_stat_row(st=None):
         """重填左侧统计行 + 计数/筛选 chips + 顶栏「待审」胶囊。
@@ -1726,9 +1808,13 @@ def main_page():
                     'color: #f59e0b' if st["n_pending"] else 'color: var(--text-secondary)')
                 for p, n in sorted(st['person_counts'].items()):
                     _c = st['person_colors'].get(p, _PERSON_PALETTE[0])
-                    ui.label(f'👤 {p}×{n}').classes(
+                    _pp = st['person_points'].get(p) or 0
+                    ui.label(f'👤 {p}×{n}' + (f'·{_pp}分' if _pp else '')).classes(
                         'text-[10px] font-bold rounded-full px-1.5 py-0.5').style(
                         f'color: {_c[0]}; background: {_c[1]}; border: 1px solid {_c[0]}')
+                if st['team_points']:
+                    ui.label(f'球队 {st["team_points"]} 分').classes(
+                        'text-[10.5px] font-bold').style('color: var(--accent)')
                 ui.label(st['export_hint']).classes('text-[10px] ml-auto').style(
                     'color: var(--text-secondary)')
         try:
@@ -1740,8 +1826,12 @@ def main_page():
         except Exception:
             pass  # 页面已销毁：只影响显示，不影响落盘
 
-    def _apply_mark_local(i, mark):
-        """方案 A/B：只把第 i 行切到 mark 外观 + 重填统计行，不碰其它行。"""
+    def _apply_mark_local(i, mark, sync_inspector=True):
+        """方案 A/B：只把第 i 行切到 mark 外观 + 重填统计行，不碰其它行。
+
+        sync_inspector=False 用于乐观更新：检查器整块重建（clear + 数十个元素）
+        是点击手感的主要开销，打完标落盘回来再重建一次即可。
+        """
         w = _card_widgets.get(i)
         if w is not None:
             try:
@@ -1753,7 +1843,8 @@ def main_page():
             except Exception:
                 pass  # 页面已销毁等：样式更新失败不影响落盘，下次重建会纠正
         _fill_stat_row()
-        _sync_inspector()
+        if sync_inspector:
+            _sync_inspector()
 
     # ---------- 顶栏 / 筛选 / 检查器 / 时间轴 / 抽屉 辅助 ----------
     def _fmt_ts(ts):
@@ -2044,6 +2135,30 @@ def main_page():
                            'border: 1px solid rgba(245,158,11,.4)')
                 ui.label(_vt).classes('text-[12px] font-bold w-full').style(
                     _vs + '; padding: 6px 9px; border-radius: 8px;')
+            with ui.column().classes('insp-card w-full gap-1'):
+                _cur_pts = 0
+                try:
+                    _cur_pts = int(clip.get("points") or 0)
+                except (TypeError, ValueError):
+                    _cur_pts = 0
+                with ui.row().classes('w-full items-center justify-between'):
+                    ui.label('得分（人工）').classes('text-[11px] font-bold tracking-wider').style(
+                        'color: var(--text-secondary)')
+                    ui.label('1 / 2 / 3 分，设分即记为 √').classes('text-[10px]').style(
+                        'color: var(--text-tertiary)')
+                with ui.row().classes('w-full items-center gap-1'):
+                    for _p in (1, 2, 3):
+                        _act = (_cur_pts == _p)
+                        ui.button(f'{_p} 分', on_click=lambda e, n=_p, i=idx: _on_set_points(i, n)
+                                  ).props('flat dense no-caps').classes('text-[11px]').style(
+                            ('background: var(--accent); color: var(--bg-canvas); ' if _act
+                             else 'color: var(--text-secondary); ')
+                            + 'border: 1px solid var(--border-subtle); border-radius: 7px; '
+                              'min-height: 0; height: 24px; padding: 0 10px;')
+                    ui.button('清除', on_click=lambda e, i=idx: _on_set_points(i, 0)).props(
+                        'flat dense no-caps').classes('text-[11px]').style(
+                        'color: var(--text-tertiary); border: 1px solid var(--border-subtle); '
+                        'border-radius: 7px; min-height: 0; height: 24px; padding: 0 8px;')
             _arms = [('LGBM', clip.get('score_lgbm'), '#4f8cff'),
                      ('斑块 B', clip.get('score_b'), '#22c55e'),
                      ('流速 flow', clip.get('score_flow'), '#a78bfa'),
@@ -2164,21 +2279,7 @@ def main_page():
             return
         export_row.classes(remove='hidden')  # 有结果时显示导出按钮
         st = _stats_payload()
-        # 人物筛选下拉选项：'' = 全部 / 仅已分类 / 各人物（带计数）/ 全局名单其他场次人物
-        try:
-            _opts = {'': '全部人物'}
-            if st['person_counts'] and st['n_person'] < len(clips):
-                _opts[detection.PERSON_FILTER_CLASSIFIED] = f'仅已分类（{st["n_person"]}）'
-            _opts.update({p: f'{p}（{n}）' for p, n in sorted(st['person_counts'].items())})
-            for p in state.load_persons():
-                if p and p not in _opts:
-                    _opts[p] = p
-            _cur = hl_person_select.value
-            if _cur not in _opts:
-                hl_person_select.set_value('')
-            hl_person_select.set_options(_opts, value=hl_person_select.value)
-        except Exception:
-            pass
+        _sync_person_options(st)
         # 选中态：当前选中行不在可见集合里时，落到第一行
         _visible = [i for i, c in enumerate(clips) if _clip_visible(c)]
         if _list_sel["idx"] not in _visible:
@@ -2234,9 +2335,10 @@ def main_page():
                             ui.label(_badge[0]).classes(
                                 'text-[10px] px-1 rounded-full font-bold shrink-0'
                             ).style(_badge[1]).tooltip(_badge[2])
-                        ui.button((f'👤 {person}' if person else '👤 分类'),
-                                  on_click=lambda e, idx=i: _on_person_clip(idx)
-                                  ).props('flat dense no-caps').classes(
+                        _person_btn = ui.button(
+                            (f'👤 {person}' if person else '👤 分类'),
+                            on_click=lambda e, idx=i: _on_person_clip(idx)
+                            ).props('flat dense no-caps').classes(
                             'text-[10px] rounded-full px-1 py-0 min-h-0 min-w-0').style(
                             f'color: {_pc[0] if _pc else "var(--text-tertiary)"}; '
                             f'border: 1px solid {_pc[0] if _pc else "var(--border-subtle)"}; '
@@ -2245,6 +2347,12 @@ def main_page():
                             'flex: 0 1 auto; max-width: 88px; overflow: hidden; '
                             'text-overflow: ellipsis; white-space: nowrap; '
                             'position: relative; z-index: 2;')
+                        _pts_lbl = ui.label(
+                            f'{int(clip.get("points") or 0)}分' if clip.get("points") else ''
+                        ).classes('text-[10px] font-bold shrink-0').style(
+                            'color: var(--accent); position: relative; z-index: 2;')
+                        if not clip.get("points"):
+                            _pts_lbl.classes(add='hidden')
                     # ✓/✕ 与缩略图同一行（旧实现是 card 的兄弟节点 → 每个进球
                     # 多占一整行按钮高度，列表看起来大片空白）
                     with ui.row().classes('items-center gap-0.5 shrink-0 row-actions ml-auto'):
@@ -2264,7 +2372,8 @@ def main_page():
                             _mark_btn_style(mark == 'reject', 'reject') +
                             '; min-height: 0; width: 22px; height: 22px; padding: 0;')
             # 方案A：登记本行可被局部更新的 3 个元素（未登记则退回整列表重建）
-            _card_widgets[i] = {'card': _card, 'keep': _keep_btn, 'rej': _rej_btn}
+            _card_widgets[i] = {'card': _card, 'keep': _keep_btn, 'rej': _rej_btn,
+                                'person': _person_btn, 'pts': _pts_lbl}
 
         _fill_stat_row(st)
         _update_topbar_meta()
@@ -2272,37 +2381,48 @@ def main_page():
 
     async def _on_preview_clip(idx):
         # 全局模式下有任务运行时拒绝：检测线程可能正在 clear/extend clips，
-        # 与 clip_action 内 len 检查→取值之间竞态（快照模式只读快照，安全）
+        # 与本地取片段的时机竞态（快照模式只读快照，安全）
         if _cards_video["path"] is None and _refuse_if_busy():
             return
+        _clips = _cards_clips()
+        if not (0 <= idx < len(_clips)):
+            return
+        _clip = _clips[idx]
+        path = _clip.get("path")
         # 检查器重建推迟到 play 之后（审核时同一轮里重建整块判定卡会推迟首帧）
         _select_row(idx, defer_inspector=True)
-        vp = _cards_video["path"]  # 取值在 await 之前：本次操作对象不该被后续状态变化改掉
-        from nicegui import run
-        # M12：clip_action 里"AI 已判的片段预览即记人工复核"会落盘重写历史，
-        # 同步执行在进球多时卡住事件循环
-        path, status = await run.io_bound(detection.clip_action, "preview", idx, video_path=vp)
-        if path and os.path.exists(path):
-            if _result_src["path"] != path:
-                # 换源会注销旧媒体路由并重建浏览器解码管线：先暂停释放旧解码器，
-                # 否则新旧两条解码管线短时并存，首帧/前几秒最容易掉帧
-                try:
-                    result_video_el.run_method('pause')
-                except Exception:
-                    pass
-                result_video_el.set_source(path)
-                _result_src["path"] = path
-            _show_right_pane('result')
-            # 自动播放（同路径时直接 play：已播完会按规范从头开始，无需重新换源）
-            result_video_el.run_method('play')
-            # 播放已下发，再用一次性 timer 重建检查器（让出本轮事件循环）
-            ui.timer(0, _sync_inspector, once=True)
-        else:
-            # N11：clip_action 只按 clip 元数据算出理论路径，片段可能已被缓存驱逐/
-            # 7 天清理删掉——此时若照旧显示"▶ 正在预览"，用户会以为播放器坏了
-            status = '片段已失效，请重新检测/加载'
+        if not (path and os.path.exists(path)):
+            # N11：片段可能已被缓存驱逐/7 天清理删掉——此时若照旧显示"▶ 正在预览"，
+            # 用户会以为播放器坏了
             _sync_inspector()
-        _set_status(status, 'info')
+            _set_status('片段已失效，请重新检测/加载', 'info')
+            return
+        if _result_src["path"] != path:
+            # 换源会注销旧媒体路由并重建浏览器解码管线：先暂停释放旧解码器，
+            # 否则新旧两条解码管线短时并存，首帧/前几秒最容易掉帧
+            try:
+                result_video_el.run_method('pause')
+            except Exception:
+                pass
+            result_video_el.set_source(path)
+            _result_src["path"] = path
+        _show_right_pane('result')
+        # 自动播放（同路径时直接 play：已播完会按规范从头开始，无需重新换源）
+        result_video_el.run_method('play')
+        # 播放已下发，再用一次性 timer 重建检查器（让出本轮事件循环）
+        ui.timer(0, _sync_inspector, once=True)
+        _note = ''
+        if (goal_verifier.is_enabled() and _clip.get("mark") in ("keep", "reject")
+                and _clip.get("mark_source") == "auto"):
+            # 「预览即人工复核」要重写整份历史（数百 ms）：先播再丢后台落盘，
+            # 旧实现是 await 完了才换源，点片段到出画面白白多等一次磁盘写
+            _note = (' | 已记为人工复核（√）' if _clip["mark"] == "keep"
+                     else ' | 已记为人工复核（×）')
+            from nicegui import run
+            _vp = _cards_video["path"]
+            asyncio.create_task(
+                run.io_bound(detection.clip_action, "preview", idx, video_path=_vp))
+        _set_status(f'▶ 正在预览第 {idx + 1} 个片段{_note}', 'info')
 
     def _on_export_clip(idx):
         # 全局模式下有任务运行时拒绝（与 √/× 同一规则：导出也要切源视频，
@@ -2320,9 +2440,11 @@ def main_page():
         # 执行处理器），所以此处捕获它、在任务里显式进入，与 NiceGUI 自己的
         # _await_and_handle_in_context 同一做法。
         from nicegui import context
-        asyncio.create_task(_run_export_clip(idx, context.slot))
+        # video_path 在点击时就取定：任务里再读 _cards_video 可能已被用户切到别的一场，
+        # 会导出错视频
+        asyncio.create_task(_run_export_clip(idx, _cards_video["path"], context.slot))
 
-    async def _run_export_clip(idx, slot):
+    async def _run_export_clip(idx, video_path, slot):
         # 导出小锁：连点/并发导出共用 nvenc 配额，逐球排队更稳
         # （模块级：同一进程内所有标签页共用一把，见 _EXPORT_CLIP_BUSY 定义处）
         if _EXPORT_CLIP_BUSY["on"]:
@@ -2334,7 +2456,7 @@ def main_page():
             from nicegui import run
             path, status = await run.io_bound(
                 detection.export_single_clip_hq, idx,
-                video_path=_cards_video["path"],
+                video_path=video_path,
                 pre_roll=int(hl_pre_roll.value), post_roll=int(hl_post_roll.value))
         except Exception as _e:
             import traceback
@@ -2360,7 +2482,8 @@ def main_page():
         # 而不是 clip["mark"] 原值 —— 否则 AI 关闭时第一次点击只会把那个看不见的 auto
         # 标记取消掉，屏幕上毫无变化，用户以为没点上（实测：某场 88 个片段里 49 个
         # 带 auto 的 ×，即 56% 的卡片要连点两下才有反应）。
-        _apply_mark_local(idx, None if _eff_mark(_clips[idx]) == _target else _target)
+        _apply_mark_local(idx, None if _eff_mark(_clips[idx]) == _target else _target,
+                          sync_inspector=False)
         from nicegui import run
         # M12：√/× 除了改标记，还要把整份历史标签写回磁盘（全量读改写；
         # 多标签间还被 _history_io_lock 串行化）——留在事件循环里会让所有页面卡顿
@@ -2385,6 +2508,29 @@ def main_page():
         # 打标是操作确认类反馈：再给一个短 toast，底栏文字不抢眼
         _ok = not (status.startswith('❌') or '失败' in status)
         _toast(status, 'ok' if _ok else 'err')
+
+    async def _on_set_points(idx, pts):
+        """人工给该球打 1/2/3 分（0 = 清除）。设分即记为 √，统计按 √ 片段求和。"""
+        if _cards_video["path"] is None and _refuse_if_busy():
+            return
+        vp = _cards_video["path"]
+        _clips = _cards_clips()
+        if not (0 <= idx < len(_clips)):
+            return
+        try:
+            pts = int(pts or 0)
+        except (TypeError, ValueError):
+            pts = 0
+        _clips[idx]["points"] = pts or None
+        if pts:
+            _clips[idx]["mark"] = "keep"
+            _clips[idx]["mark_source"] = "manual"
+            _apply_mark_local(idx, 'keep', sync_inspector=False)
+        _update_points_local(idx, pts)
+        from nicegui import run
+        _, status = await run.io_bound(
+            detection.clip_action, "set_points", idx, video_path=vp, points=pts)
+        _set_status(status, 'info')
 
     async def _on_highlights():
         vp = _cards_video["path"]

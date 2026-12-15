@@ -911,17 +911,20 @@ def _merge_manual_scope(old_list, new_set, manual_scope):
 
 def update_history_labels(video_path, kept_ts_list, deleted_ts_list, person_map=None,
                           auto_rejected_ts_list=None, auto_kept_ts_list=None,
-                          manual_scope=None):
-    """对已有历史记录打/更新标签（加写锁防与 add_history 全量写竞态）。"""
+                          manual_scope=None, points_map=None):
+    """对已有历史记录打/更新标签（加写锁防与 add_history 全量写竞态）。
+
+    points_map: {进球ts: 1|2|3}（0 表示清除该球得分），与 person_map 同为增量合并。
+    """
     with _history_io_lock:
         return _update_history_labels_impl(video_path, kept_ts_list, deleted_ts_list,
                                            person_map, auto_rejected_ts_list,
-                                           auto_kept_ts_list, manual_scope)
+                                           auto_kept_ts_list, manual_scope, points_map)
 
 
 def _update_history_labels_impl(video_path, kept_ts_list, deleted_ts_list, person_map=None,
                                auto_rejected_ts_list=None, auto_kept_ts_list=None,
-                               manual_scope=None):
+                               manual_scope=None, points_map=None):
     """对已有历史记录打/更新标签（增量写，不重建整条记录，不会丢检测元信息）。
 
     **正负样本都按来源分流**，人工与模型各存各的：
@@ -988,6 +991,21 @@ def _update_history_labels_impl(video_path, kept_ts_list, deleted_ts_list, perso
             else:
                 persons.pop(key, None)
         labels["persons"] = persons
+    if points_map is not None:
+        # 得分：{ts(str): 1|2|3}，0/空 = 清除。键同样存 str(round(ts,3))
+        points = {str(k): int(v) for k, v in (labels.get("points") or {}).items()
+                  if v}
+        for ts, pts in points_map.items():
+            key = str(round(float(ts), 3))
+            try:
+                pts = int(pts or 0)
+            except (TypeError, ValueError):
+                pts = 0
+            if pts > 0:
+                points[key] = pts
+            else:
+                points.pop(key, None)
+        labels["points"] = points
     labels["label_time"] = now
     target["labels"] = labels
     # 保留记录的"检测时间"（time/timestamp）不动：旧实现覆盖成标记时间会让
@@ -1206,7 +1224,7 @@ def get_labels(video_path):
 
     返回 {"kept": list|None, "deleted": list|None, "auto_kept": list|None,
           "auto_rejected": list|None, "label_time": str|None,
-          "persons": {float ts: 人物名}}。
+          "persons": {float ts: 人物名}, "points": {float ts: 1|2|3}}。
     kept/deleted = 人工标签，auto_kept/auto_rejected = 模型自动判定（见
     _update_history_labels_impl 的来源分流表）。找不到记录 / 无标签时返回 None 字段。
 
@@ -1227,11 +1245,13 @@ def get_labels(video_path):
         logging.getLogger("state").warning(
             f"[WARN] get_labels 读取历史失败（{last_err}），本次不回填标记")
         return {"kept": None, "deleted": None, "auto_kept": None,
-                "auto_rejected": None, "label_time": None, "persons": {}}
+                "auto_rejected": None, "label_time": None, "persons": {},
+                "points": {}}
     hit_idx = _find_history_record(records, video_path)
     if hit_idx is None:
         return {"kept": None, "deleted": None, "auto_kept": None,
-                "auto_rejected": None, "label_time": None, "persons": {}}
+                "auto_rejected": None, "label_time": None, "persons": {},
+                "points": {}}
     lab = records[hit_idx].get("labels") or {}
     # persons 键是 JSON 字符串（存盘时 str(round(ts,3))），转回 float 供精确匹配
     persons = {}
@@ -1240,12 +1260,19 @@ def get_labels(video_path):
             persons[round(float(k), 3)] = str(v)
         except (TypeError, ValueError):
             continue
+    # points 同理：{str(ts): 1|2|3} → {float ts: int}
+    points = {}
+    for k, v in (lab.get("points") or {}).items():
+        try:
+            points[round(float(k), 3)] = int(v)
+        except (TypeError, ValueError):
+            continue
     return {"kept": list(lab["kept"]) if "kept" in lab else None,
             "deleted": list(lab["deleted"]) if "deleted" in lab else None,
             "auto_kept": list(lab["auto_kept"]) if "auto_kept" in lab else None,
             "auto_rejected": list(lab["auto_rejected"]) if "auto_rejected" in lab else None,
             "label_time": lab.get("label_time"),
-            "persons": persons}
+            "persons": persons, "points": points}
 
 
 def label_sets(labels: dict):

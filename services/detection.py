@@ -492,7 +492,7 @@ def _build_verify_snapshot(clips):
         return None
 
 
-def _persist_marks(video_path, clips, write_manual=True):
+def _persist_marks(video_path, clips, write_manual=True, points_map=None):
     """把 clips 上的标记**按来源**落盘。
 
     人工 √/× → kept/deleted（训练集读它）；模型 √/× → auto_kept/auto_rejected。
@@ -526,6 +526,7 @@ def _persist_marks(video_path, clips, write_manual=True):
             auto_kept_ts_list=auto_keep,
             auto_rejected_ts_list=auto_rej,
             manual_scope=_scope,
+            points_map=points_map,
         )
     except Exception as e:
         log.warning(f"[MARKS] 标记落盘失败（不影响本次结果）: {e}")
@@ -1886,13 +1887,15 @@ def schedule_verify(video_path):
     threading.Thread(target=_worker, name="ai-verify", daemon=True).start()
 
 
-def clip_action(action, idx, video_path=None, person=None):
+def clip_action(action, idx, video_path=None, person=None, points=None):
     """处理卡片按钮操作。
 
     video_path=None: 单视频模式，操作全局 last_goal_clips（原逻辑不变）。
     video_path 非空: 流水线快照模式，操作 batch_results[video_path] 内的数据，
                      不触碰全局 state（后台批量检测运行中也可安全调用）。
     person: set_person 动作的人物名（"" = 清除分类）。
+    points: set_points 动作的得分（1/2/3；0/None = 清除）。设分即视为进球（√），
+            与"球队/个人得分只统计 √ 片段"的口径一致。
     """
     # ===== 选择数据源：快照模式 or 全局模式 =====
     if video_path is not None:
@@ -1952,6 +1955,27 @@ def clip_action(action, idx, video_path=None, person=None):
         if not _ok_person:
             msg += "（⚠ 未能写入历史，重启后会丢失）"
         return None, msg
+    elif action == "set_points":
+        # 得分：1/2/3 分；0/None = 清除。设了分就视为进球（√），
+        # 免得用户还要再点一次 ✓（得分本身已经表达了"进了"）
+        clip = clips[idx]
+        ts = clip["ts"]
+        try:
+            pts = int(points or 0)
+        except (TypeError, ValueError):
+            pts = 0
+        if pts < 0 or pts > 3:
+            pts = 0
+        clip["points"] = pts or None
+        if pts:
+            clip["mark"] = "keep"
+            clip["mark_source"] = "manual"
+        kept.clear()
+        kept.update(i for i, c in enumerate(clips) if c.get("mark") == "keep")
+        _persist_marks(video_path if video_path else state.video_state["path"],
+                       clips, points_map={ts: pts})
+        shown = f'{pts} 分' if pts else '已清除得分'
+        return None, f'第 {idx+1} 个片段（{ts:.1f}s）→ {shown}'
     elif action in ("mark_keep", "mark_reject"):
         # √/× 仅做标记，不删除片段（列表保持完整，导出集锦只取 √）
         target = "keep" if action == "mark_keep" else "reject"
@@ -2567,6 +2591,20 @@ def _on_load_history_impl(idx_choice, progress_callback, ai_backfill=True):
                 n_person += 1
         if n_person:
             log.info(f"[LOAD] persons matched: {n_person}")
+    # 得分回填（1/2/3 分）：键同样是 str(round(ts,3))
+    points_map = labels.get("points") or {}
+    if points_map:
+        n_pts = 0
+        for c in state.last_goal_clips:
+            _p = points_map.get(str(round(float(c["ts"]), 3)))
+            if _p:
+                try:
+                    c["points"] = int(_p)
+                    n_pts += 1
+                except (TypeError, ValueError):
+                    pass
+        if n_pts:
+            log.info(f"[LOAD] points matched: {n_pts}")
 
     # ===== AI 复核：历史片段缺分数时补跑四臂集成打分 =====
     # 片段缓存历史上只存 ts/path/idx（旧条目连 score 都没有），历史回读若拿到
@@ -2684,12 +2722,14 @@ def _restore_labels_to_clips(clips, video_path, keep_existing_manual=False):
     auto_kept_set = set()
     auto_rej_set = set()
     persons_map = {}
+    points_map = {}
     if labels:
         deleted_set = {float(t) for t in (labels.get("deleted") or [])}
         kept_set = {float(t) for t in (labels.get("kept") or [])}
         auto_kept_set = {float(t) for t in (labels.get("auto_kept") or [])}
         auto_rej_set = {float(t) for t in (labels.get("auto_rejected") or [])}
         persons_map = labels.get("persons") or {}
+        points_map = labels.get("points") or {}
     kept_idx = []
     has_marks = bool(deleted_set or kept_set or auto_kept_set or auto_rej_set)
     for idx, c in enumerate(clips):
@@ -2722,6 +2762,13 @@ def _restore_labels_to_clips(clips, video_path, keep_existing_manual=False):
         # 人物分类独立回填：已有保留、缺失才补历史值
         if not c.get("person") and persons_map.get(ts):
             c["person"] = persons_map[ts]
+        # 得分回填（1/2/3 分）：同口径，已有值保留
+        _pts = points_map.get(str(ts)) or points_map.get(ts)
+        if _pts and c.get("points") is None:
+            try:
+                c["points"] = int(_pts)
+            except (TypeError, ValueError):
+                pass
     return set(kept_idx), has_marks
 
 
