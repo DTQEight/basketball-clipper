@@ -2754,6 +2754,15 @@ def _on_batch_load_video_impl(selected, progress_callback):
         return None, "", "请先扫描文件夹并选择视频"
     video_path = selected
     state.batch_current_video = video_path
+    # 场次绑定：先把全局显示别名切到**本视频自己的场次**再清空/填充。
+    # 否则清掉的是"上一个显示视频"的场次列表，又把本视频的结果写进那个场次，
+    # 表现为：切来切去之后某一场的审核结果消失/串到别的视频上。
+    state.activate_session(video_path)
+    # 快照/场次是同一份存储：清空列表前必须先取副本，否则下面会读到刚被清空的
+    # 同一个 list（表现为"切回已完成视频，进球全部消失"）
+    _snap = state.batch_results.get(video_path)
+    _snap_goals = list(_snap["goals"]) if _snap else []
+    _snap_clips = list(_snap["clips"]) if _snap else []
     # —— 切换批量视频：先统一清空上一个视频的进球 state（不论后续是否命中历史记录，都先清再填）——
     # 这样避免「提前 return 分支漏清空」或者「异步生成预览期间 UI 残留旧卡片」。
     # 和单文件模式的 load_video 保持一致的先清后填策略。
@@ -2816,11 +2825,11 @@ def _on_batch_load_video_impl(selected, progress_callback):
                 f"{info['width']}x{info['height']} | {info['codec']}")
 
     # —— 流水线快照优先：批量识别后点视频，优先从快照水合 ——
-    # 快照里保留了人工删减后的 goals/clips，比走历史记录重新生成预览更快，且不丢删减结果
-    snap = state.batch_results.get(video_path)
-    if snap and snap.get("clips"):
-        state.last_goals.extend(snap["goals"])
-        state.last_goal_clips.extend([dict(c) for c in snap["clips"]])
+    # 快照就是本视频自己的场次（上面已 activate_session 并清空），回填用清理前的副本；
+    # 快照保留了人工删减后的 goals/clips，比走历史记录重新生成预览更快，且不丢删减结果
+    if _snap_clips:
+        state.last_goals.extend(_snap_goals)
+        state.last_goal_clips.extend(_snap_clips)
         # 手动补录的进球不在快照里（快照只存检测当次的结果）→ 切走再切回会
         # 「消失」。按历史 manual_goals 把缺失的补回来（预览片段就地生成）
         _manual_missing = sorted(
@@ -2854,11 +2863,8 @@ def _on_batch_load_video_impl(selected, progress_callback):
         _mark_manual_sources(state.last_goal_clips, video_path)
         state.set_kept(_restored_kept if _has_marks
                        else set(range(len(state.last_goal_clips))))
-        # 快照同步：流水线快照模式（_cards_clips）与单视频共用同一份结果，
-        # 否则补录的球在快照视图里仍然看不见
-        if _manual_missing:
-            snap["goals"] = list(state.last_goals)
-            snap["clips"] = [dict(c) for c in state.last_goal_clips]
+        # 快照与场次是同一份 list（alias），补录/回填已就地生效，不再拷贝同步
+        # （旧实现 `snap["clips"] = [dict(c) ...]` 会把别名指向新 list，之后两边各改各的）
         status = (f"已加载: {os.path.basename(video_path)}\n"
                   f"{'已标定' if video_path in state.batch_calibs else '未标定'}\n"
                   f"进球: {len(state.last_goals)} 个（含人工删减/补录）\n"
@@ -3129,8 +3135,12 @@ def _run_batch_detect_impl(start_frame, end_frame, ball_conf, min_gap_sec,
     paths = list(video_paths) if video_paths is not None else list(state.batch_files)
     if not paths:
         return "请先加载文件夹", False
-    # 流水线快照：重跑批量时覆盖旧的批量结果（不误清单视频已加载的场次）
-    state.clear_batch_sessions()
+    # 流水线快照：只重置**本轮要跑的视频**的场次。
+    # 旧实现 clear_batch_sessions() 清掉全部批量来源场次——「先单个试识别一场、
+    # 再批量跑其余几场」时，上一场已完成的结果会被连带删除，回到列表点开就没有
+    # 可审核的内容；勾选子集重跑同理（没勾的视频不该被清）。
+    for _p in paths:
+        state.sessions.pop(_p, None)
     # 当前视频若已标定但未点「保存标定」，批量前自动保存，避免漏处理
     cur = state.batch_current_video
     if (cur and cur in paths and cur not in state.batch_calibs

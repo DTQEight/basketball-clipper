@@ -334,8 +334,12 @@ def main_page():
                         'flat dense no-caps').style(_tab_style(True))
                     _tab_result = ui.button('结果片段', on_click=lambda: _show_right_pane('result')).props(
                         'flat dense no-caps').style(_tab_style(False))
-                    _tab_hl = ui.button('集锦', on_click=lambda: _show_right_pane('highlights')).props(
-                        'flat dense no-caps').style(_tab_style(False))
+                    def _on_tab_hl():
+                        # 切回集锦时恢复播放（切走时被 pause，回来若只切可见性就停在原地）
+                        _show_right_pane('highlights')
+                        highlights_video_el.run_method('play')
+                    _tab_hl = ui.button('集锦', on_click=_on_tab_hl).props(
+                        'flat dense no-caps').style(_tab_style(False)).classes(add='hidden')
                     _tabs.update({'preview': _tab_preview, 'result': _tab_result, 'highlights': _tab_hl})
                     ui.space()
                     cur_tc_label = ui.label('—').classes('text-[11.5px] font-mono').style(
@@ -791,6 +795,13 @@ def main_page():
         if state.video_state.get("path") is None:
             _set_status('请先加载视频', 'err')
             return
+        # 补录写的是「当前加载的视频」（add_manual_goal 内部用 video_state.path），
+        # 而快照模式下卡片显示的是另一场的片段：两者不一致时必须拦下，
+        # 否则球会被写进别的视频的历史，界面上还看不到（以为补录失败）
+        _vp_snap = _cards_video["path"]
+        if _vp_snap is not None and _vp_snap != state.video_state.get("path"):
+            _set_status('当前查看的是其它场次的快照，请先在下拉框选中该视频再补录', 'err')
+            return
         text = (insert_input.value or '').strip()
         if not text:
             # 留空 = 用当前帧：看完画面直接补录，不用手算秒数
@@ -880,18 +891,18 @@ def main_page():
             if not files:
                 _set_status('文件夹内没有找到视频文件', 'err')
                 return
-            # 切换到批量模式：立即清空上一个视频的 state + 同步 UI 空列表
+            # 切换到批量模式：把显示别名指到空场次 + 同步 UI 空列表
             # （否则 _on_batch_load_video 异步生成预览期间，UI 会一直残留上一个视频的进球卡片）
-            state.last_goal_clips.clear()
-            state.last_goals.clear()
-            state.kept_goal_indices.clear()
+            # 不能 .clear() 当前场次的列表——那清掉的是"上一个视频"自己的场次，
+            # 已完成的审核结果会从内存里消失（历史里还有，但快照/人工删减就丢了）
+            state.activate_session(None)
             _cards_video["path"] = None  # 离开快照查看模式
             _refresh_result_cards()
             state.batch_files = files
             state.batch_calibs = {}
             state.batch_current_video = None
-            # 清掉上一轮批量快照（不误伤单视频已加载的场次）
-            state.clear_batch_sessions()
+            # 不清上一轮批量场次：重载目录后仍可点回已完成视频审核；
+            # 真正重跑时由 batch 任务按本轮勾选的路径逐个重置
             # 单节勾选：保留本会话里仍存在的勾选（重载同一目录不会被重置成全选）；
             # 首次加载 / 换了目录（交集为空）→ 默认全选
             state.batch_selected &= set(files)
@@ -915,11 +926,13 @@ def main_page():
         if not token:
             return
         batch_panel.classes(add='hidden')
+        batch_switch.visible = False  # 左栏「切换视频」只在批量模式有意义
         state.batch_files = []
         state.batch_calibs = {}
         state.batch_current_video = None
         state.batch_selected = set()
-        state.clear_batch_sessions()
+        # 单视频加载只切换当前视图；已完成的批量场次仍可从列表回看审核。
+        # 批量任务开始时会自行清理上一轮批量快照。
         _cards_video["path"] = None  # 离开快照查看模式
         # 重要：state.last_goal_clips/last_goals/kept_goal_indices 的清空
         #       已下沉到 detection.load_video 业务层（切视频即清空），UI 层不再重复
@@ -1473,6 +1486,10 @@ def main_page():
         # 无论成功/失败都刷新卡片：失败路径 run_detect 已清空 state，
         # 不刷新会残留上一个视频的卡片（点击预览静默无效）
         _refresh_result_cards()
+        # 批量模式下用「开始识别」只跑当前一场时，列表里的完成标记也要同步，
+        # 否则这一场已经识别完，下拉框仍显示「✓ 已标定」，用户以为没有结果可审
+        if state.batch_files:
+            _refresh_batch_list()
 
     # ===== 人物分类对话框（页面级创建一次；内容每次打开时重建） =====
     with ui.dialog() as person_dlg, ui.card().classes('p-4 gap-3 w-96'):
@@ -2458,6 +2475,7 @@ def main_page():
         if path and os.path.exists(path):
             ui.download(path)
             highlights_video_el.set_source(path)
+            _tab_hl.classes(remove='hidden')  # 有集锦后才出现「集锦」页签
             _show_right_pane('highlights')
         else:
             _show_right_pane('preview')
@@ -2548,6 +2566,7 @@ def main_page():
         if path and os.path.exists(path):
             ui.download(path)
             highlights_video_el.set_source(path)
+            _tab_hl.classes(remove='hidden')  # 有集锦后才出现「集锦」页签
             _show_right_pane('highlights')
         else:
             _show_right_pane('preview')
@@ -2729,6 +2748,7 @@ def main_page():
         # 并复位快照查看指针——否则此前批量快照查看残留的 _cards_video["path"]
         # 会让列表/√×/导出仍作用在旧快照视频上，历史记录看似加载实则操作错对象
         batch_panel.classes(add='hidden')
+        batch_switch.visible = False  # 历史加载回到单视频模式，左栏切换器一并隐藏
         _cards_video["path"] = None
         info_text.set_text(info)
         _set_status(status, 'ok' if frame is not None else 'err')

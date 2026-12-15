@@ -338,12 +338,6 @@ def set_kept(indices):
     kept_goal_indices.update(indices)
 
 
-def clear_batch_sessions():
-    """只清批量来源的场次，保留单视频已加载场次（单视频加载文件夹外的视频时调用）。"""
-    for key in [k for k, v in sessions.items() if v.get("source") == "batch"]:
-        sessions.pop(key, None)
-
-
 # ============ 进程退出兜底：断点落盘（P0-2） ============
 # 检测线程注册一个"立即收尾"钩子；SIGTERM/SIGINT/atexit 时统一调用，
 # 让正常取消路径把最后一次断点写盘（否则 kill 进程会丢失最近一段进度）。
