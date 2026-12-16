@@ -207,7 +207,7 @@ def _generate_preview_clips(video_path, goals, start, end, fps, total, stamp,
     """
     import imageio_ffmpeg
     import subprocess as _sp
-    from concurrent.futures import ThreadPoolExecutor, as_completed
+    from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as _FutTimeout
 
     if not goals:
         return []
@@ -352,20 +352,42 @@ def _generate_preview_clips(video_path, goals, start, end, fps, total, stamp,
     clips = []
     _done = 0
     _clips_t0 = time.time()
+    cancelled = False
     # 进度回调统一在提交线程（本线程）内触发，保持单线程调用语义，与旧串行版一致
-    with ThreadPoolExecutor(max_workers=_workers) as pool:
+    pool = ThreadPoolExecutor(max_workers=_workers)
+    try:
         futs = [pool.submit(_cut_one, gi, gts) for gi, gts in enumerate(goals)]
-        for fut in as_completed(futs):
-            clip = fut.result()
-            if clip is not None:
-                clips.append(clip)
-            _done += 1
-            if progress_callback:
-                # 预计剩余时间：按片段完成速率线性外推
-                _eta_sec = ((len(goals) - _done) / max(_done, 1)
-                            * max(time.time() - _clips_t0, 0.001))
-                progress_callback(80 + 18 * _done / len(goals),
-                                  f'生成片段 {_done}/{len(goals)} | 预计剩余 {_eta_sec:.0f}s')
+        _pending = set(futs)
+        while _pending:
+            try:
+                # 1s 轮询：取消后最多等一轮就收尾，而不是等已提交的整批 ffmpeg
+                for fut in as_completed(list(_pending), timeout=1.0):
+                    _pending.discard(fut)
+                    clip = fut.result()
+                    if clip is not None:
+                        clips.append(clip)
+                    _done += 1
+                    if progress_callback:
+                        # 预计剩余时间：按片段完成速率线性外推
+                        _eta_sec = ((len(goals) - _done) / max(_done, 1)
+                                    * max(time.time() - _clips_t0, 0.001))
+                        progress_callback(80 + 18 * _done / len(goals),
+                                          f'生成片段 {_done}/{len(goals)} | 预计剩余 {_eta_sec:.0f}s')
+            except _FutTimeout:
+                pass
+            if cancel_check and cancel_check():
+                cancelled = True
+                break
+    finally:
+        if cancelled:
+            # 取消：丢弃排队任务，且不等待运行中的切片——否则要等整批已提交的
+            # ffmpeg 跑完（几十个片段数分钟），用户看到的就是「点了取消没反应」
+            try:
+                pool.shutdown(wait=False, cancel_futures=True)
+            except TypeError:  # Python < 3.9 没有 cancel_futures
+                pool.shutdown(wait=False)
+        else:
+            pool.shutdown(wait=True)
     # as_completed 完成顺序乱，按进球序恢复，保证卡片时间戳顺序稳定
     clips.sort(key=lambda c: c["idx"])
     # 每场固定留一行打点（含失败/回退片段），用于定性「钱花在等锁/IO/解码/编码哪一段」
@@ -513,13 +535,13 @@ def _persist_marks(video_path, clips, write_manual=True, points_map=None):
     此时全量替换会把看不见的旧标签当成"无标记"整批抹掉。
 
     kept 索引由调用方按各自语义同步（clip_action 只取 √；_sync_marks 在"完全无标记"
-    时要保持全选，语义不同）。不抛异常——标记是增强功能，写盘失败只记日志。
+    时要保持全选，语义不同）。不抛异常；返回是否成功，方便交互层反馈保存失败。
     """
     manual_keep, manual_rej, auto_keep, auto_rej = _split_marks_by_source(clips)
     _scope = ([c["ts"] for c in clips if c.get("ts") is not None]
               if write_manual else None)
     try:
-        state.update_history_labels(
+        return bool(state.update_history_labels(
             video_path,
             kept_ts_list=manual_keep if write_manual else None,
             deleted_ts_list=manual_rej if write_manual else None,
@@ -527,9 +549,10 @@ def _persist_marks(video_path, clips, write_manual=True, points_map=None):
             auto_rejected_ts_list=auto_rej,
             manual_scope=_scope,
             points_map=points_map,
-        )
+        ))
     except Exception as e:
         log.warning(f"[MARKS] 标记落盘失败（不影响本次结果）: {e}")
+        return False
 
 
 def _sync_marks(video_path, clips, write_manual=True):
@@ -1887,7 +1910,8 @@ def schedule_verify(video_path):
     threading.Thread(target=_worker, name="ai-verify", daemon=True).start()
 
 
-def clip_action(action, idx, video_path=None, person=None, points=None):
+def clip_action(action, idx, video_path=None, person=None, points=None,
+                clips_override=None, history_path=None):
     """处理卡片按钮操作。
 
     video_path=None: 单视频模式，操作全局 last_goal_clips（原逻辑不变）。
@@ -1898,7 +1922,10 @@ def clip_action(action, idx, video_path=None, person=None, points=None):
             与"球队/个人得分只统计 √ 片段"的口径一致。
     """
     # ===== 选择数据源：快照模式 or 全局模式 =====
-    if video_path is not None:
+    if clips_override is not None:
+        clips = clips_override
+        kept = set(i for i, c in enumerate(clips) if c.get("mark") == "keep")
+    elif video_path is not None:
         snap = state.batch_results.get(video_path)
         if not snap:
             return None, ""
@@ -1920,9 +1947,11 @@ def clip_action(action, idx, video_path=None, person=None, points=None):
         if goal_verifier.is_enabled() and clip.get("mark") in ("keep", "reject") \
                 and clip.get("mark_source") == "auto":
             clip["mark_source"] = "manual"
-            _persist_marks(video_path if video_path else state.video_state["path"], clips)
+            _saved = _persist_marks(history_path or video_path or state.video_state["path"], clips)
             _sym = "√" if clip["mark"] == "keep" else "×"
             _note = f" | 已记为人工复核（{_sym}）"
+            if not _saved:
+                _note += "（⚠ 复核标签未能写入历史）"
         return clip["path"], f"▶ 正在预览第 {idx+1} 个片段{_note}"
     elif action == "export":
         return clips[idx]["path"], f"已导出: {clips[idx]['path']}"
@@ -1936,7 +1965,7 @@ def clip_action(action, idx, video_path=None, person=None, points=None):
         # 用户以为分类存下了，重启后才发现丢了（且忽略返回值时连日志都没有）
         try:
             _ok_person = state.update_history_labels(
-                video_path if video_path else state.video_state["path"],
+                history_path or video_path or state.video_state["path"],
                 kept_ts_list=None, deleted_ts_list=None,
                 person_map={ts: name},
             )
@@ -1972,10 +2001,13 @@ def clip_action(action, idx, video_path=None, person=None, points=None):
             clip["mark_source"] = "manual"
         kept.clear()
         kept.update(i for i, c in enumerate(clips) if c.get("mark") == "keep")
-        _persist_marks(video_path if video_path else state.video_state["path"],
-                       clips, points_map={ts: pts})
+        _saved = _persist_marks(history_path or video_path or state.video_state["path"],
+                                clips, points_map={ts: pts})
         shown = f'{pts} 分' if pts else '已清除得分'
-        return None, f'第 {idx+1} 个片段（{ts:.1f}s）→ {shown}'
+        msg = f'第 {idx+1} 个片段（{ts:.1f}s）→ {shown}'
+        if not _saved:
+            msg += '（⚠ 未能写入历史，重启后会丢失）'
+        return None, msg
     elif action in ("mark_keep", "mark_reject"):
         # √/× 仅做标记，不删除片段（列表保持完整，导出集锦只取 √）
         target = "keep" if action == "mark_keep" else "reject"
@@ -1995,13 +2027,15 @@ def clip_action(action, idx, video_path=None, person=None, points=None):
         kept.clear()
         kept.update(i for i, c in enumerate(clips) if c.get("mark") == "keep")
         # 标签飞轮：按来源分流落盘（与 _sync_marks 同一个出口，见 _persist_marks）
-        _persist_marks(video_path if video_path else state.video_state["path"], clips)
+        _saved = _persist_marks(history_path or video_path or state.video_state["path"], clips)
         sym = {"keep": "√ 确认", "reject": "× 误报"}.get(clip["mark"], "已取消标记")
         # 提示里的计数含模型判定（人工只需知道"这一场现在有多少 √ / ×"）
         n_keep = sum(1 for c in clips if c.get("mark") == "keep")
         n_reject = sum(1 for c in clips if c.get("mark") == "reject")
         msg = (f"第 {idx+1} 个片段（{ts:.1f}s）{sym} | "
                f"√ {n_keep} · × {n_reject} · 待标 {len(clips) - n_keep - n_reject}")
+        if not _saved:
+            msg += " | ⚠ 标签未能写入历史，重启后会丢失"
         return None, msg
     return None, ""
 

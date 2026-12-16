@@ -167,3 +167,28 @@ class TestPreviewTimingWiring:
             detection._generate_preview_clips(
                 "src.mp4", [1.0], 0, 10, 30.0, 300, "stamp")
         assert any(r.message.startswith('[打点] 片段 0') for r in caplog.records)
+
+
+class TestPreviewCancel:
+    """取消必须立刻生效：旧实现 with ThreadPoolExecutor 会等整批已提交的 ffmpeg
+    跑完（几十个片段数分钟），用户看到的是「点了取消没反应」。"""
+
+    def test_cancel_does_not_wait_for_inflight_slices(self, _preview_env, monkeypatch):
+        import time as _time
+
+        def _slow_run(cmd, **kw):
+            _time.sleep(3.0)                       # 模拟一个正在跑的 ffmpeg
+            out = cmd[-1]
+            if out != "-":
+                with open(out, "wb") as f:
+                    f.write(b"fake mp4 bytes")
+            return _FakeProc()
+
+        monkeypatch.setattr(subprocess, "run", _slow_run)
+        _t0 = _time.time()
+        clips = detection._generate_preview_clips(
+            "src.mp4", [1.0] * 6, 0, 60, 30.0, 1800, "stamp",
+            cancel_check=lambda: _time.time() - _t0 > 0.3)
+        elapsed = _time.time() - _t0
+        assert clips == []                          # 取消后不返回半成品
+        assert elapsed < 2.0, f'取消后仍等待了 {elapsed:.1f}s'

@@ -150,6 +150,20 @@ class TestPersistMarksScope:
         assert captured["manual_scope"] is None
         assert captured["kept_ts_list"] is None
 
+    def test_persist_marks_reports_success(self, monkeypatch):
+        monkeypatch.setattr(state, "update_history_labels", lambda *_a, **_kw: True)
+        assert detection._persist_marks("/v.mp4", [{"ts": 1.0, "mark": "keep"}]) is True
+
+    def test_persist_marks_reports_failure(self, monkeypatch):
+        monkeypatch.setattr(state, "update_history_labels", lambda *_a, **_kw: False)
+        assert detection._persist_marks("/v.mp4", [{"ts": 1.0, "mark": "keep"}]) is False
+
+    def test_persist_marks_reports_exception(self, monkeypatch):
+        def _fail(*_a, **_kw):
+            raise OSError("disk full")
+        monkeypatch.setattr(state, "update_history_labels", _fail)
+        assert detection._persist_marks("/v.mp4", [{"ts": 1.0, "mark": "keep"}]) is False
+
 
 class TestExportSingleClipHq:
     """export_single_clip_hq：卡片「导出」按集锦规格现切单球（hq 质量 + 时长）。
