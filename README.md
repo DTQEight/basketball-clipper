@@ -66,11 +66,14 @@ basketball-clipper/
 │   ├── detection.py        # 检测调度 / 进度回调 / 三级日志 / 标记与集锦 / 人物分类
 │   ├── goal_verifier.py    # 四臂集成 AI 复核：逐候选打分 + 达标自动 √
 │   ├── state.py            # 历史记录（含 labels 标签池）/ 断点 / 片段缓存 / 全局人物名单
+│   ├── thumbnails.py       # 片段缩略图（按路径+mtime+size 缓存）
 │   └── video_utils.py      # 视频元信息 / 帧转码
 ├── training/               # 离线训练流水线：四臂特征抽取 / 训练 / 集成搜索与阈值标定
 ├── cutter/ffmpeg_cutter.py # ffmpeg 剪辑（NVENC 探测 / 流拷贝拼接）
 ├── assets/logo/            # 品牌 Logo：SVG 源文件 / 多尺寸 PNG / favicon.ico / installer.ico
 ├── start.bat / start.sh    # Windows / Linux 一键启动
+├── tests/                  # pytest（337 项）
+├── tools/                  # 品牌资产生成（Logo PNG / ico）
 └── doc/                    # 文档（算法 / 性能 / FAQ / 训练 / 输出 / 更新日志）
 ```
 
