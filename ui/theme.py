@@ -24,6 +24,45 @@ HEAD_HTML = '''
   --ok: #3b8062;
   --err: #b55b4b;
   --busy: #53756a;
+  /* ===== 尺寸阶梯（P1）=====
+     审核台等紧凑区域一律引用这些令牌，不再写裸数值：
+     控件高度 22(页头微件) / 24(次要) / 28(主操作) / 32(宽松)
+     字号 10.5(说明) / 11(控件与标签) / 13(正文) */
+  --ctl-h-xs: 22px;
+  --ctl-h-sm: 24px;
+  --ctl-h: 28px;
+  --ctl-h-lg: 32px;
+  --fs-xs: 10.5px;
+  --fs-sm: 11px;
+  --fs-md: 13px;
+  --radius-sm: 5px;
+  --radius: 6px;
+  --radius-lg: 10px;
+  --gap-xs: 4px;
+  --gap: 6px;
+  /* ===== 语义色（P2）=====
+     内联样式只引用这些，不再写裸 #hex / rgba：
+       --ok/--err/--warn     基础语义色（文字、图标）
+       --*-soft              强调色（比基础色更亮，用于"待定/通过"徽章）
+       --*-border            1px 描边
+       --*-weak              12% 淡底 */
+  --warn: #a9782f;
+  --warn-soft: #f59e0b;
+  --warn-border: rgba(245, 158, 11, 0.45);
+  --warn-weak: rgba(245, 158, 11, 0.12);
+  --ok-soft: #22c55e;
+  --ok-border: rgba(34, 197, 94, 0.5);
+  --ok-weak: rgba(34, 197, 94, 0.12);
+  --err-soft: #ef4444;
+  --err-border: rgba(239, 68, 68, 0.5);
+  --err-weak: rgba(239, 68, 68, 0.12);
+  --info: #4f8cff;
+  --info-soft: #a8c6ff;
+  --info-border: rgba(79, 140, 255, 0.45);
+  --info-weak: rgba(79, 140, 255, 0.14);
+  --on-accent: #171412;
+  --accent-border: #ecb79a;
+  --accent-weak: rgba(229, 107, 54, 0.12);
   --font-sans: 'Segoe UI Variable Text', 'Segoe UI', -apple-system,
     BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif;
   --font-mono: 'Cascadia Mono', 'SF Mono', Consolas, Menlo, monospace;
@@ -48,23 +87,23 @@ body {
     color: var(--text-secondary) !important; background: transparent !important;
     box-shadow: none !important;
   }
-  .app-shell .q-btn:is(.intro-import, .detect-action, .review-keep, .export-action, .source-load-action, .batch-detect-action) {
+  .app-shell .q-btn:is(.intro-import, .detect-action, .export-action, .source-load-action, .batch-detect-action) {
     color: #fff !important; background: var(--accent) !important; border-color: var(--accent) !important;
   }
-  .app-shell .q-btn:is(.intro-import, .detect-action, .review-keep, .export-action, .source-load-action, .batch-detect-action):not(:disabled):not(.disabled):not([aria-disabled='true']):hover {
+  .app-shell .q-btn:is(.intro-import, .detect-action, .export-action, .source-load-action, .batch-detect-action):not(:disabled):not(.disabled):not([aria-disabled='true']):hover {
     background: var(--accent-hover) !important;
   }
   .app-shell .q-btn.score-idle {
     color: #59635a !important; background: #f3f5f0 !important; border-color: #dfe4da !important;
   }
   .app-shell .q-btn.score-selected {
-    color: var(--accent) !important; background: var(--accent-muted) !important; border-color: #ecb79a !important;
+    color: var(--accent) !important; background: var(--accent-muted) !important; border-color: var(--accent-border) !important;
   }
   .app-shell .q-btn.review-reject {
     color: #a3594d !important; background: #fff9f6 !important; border-color: #e5c9be !important;
   }
   .app-shell .q-btn.queue-filter.filter-active {
-    color: #b75328 !important; background: #fff0e7 !important; border-color: transparent !important;
+    color: #b75328 !important; background: #fff0e7 !important; border-color: var(--accent-border) !important;
   }
   .app-shell .q-btn:is(:disabled, .disabled, [aria-disabled='true']),
   .app-shell .q-btn.queue-filter.filter-active:is(:disabled, .disabled, [aria-disabled='true']) {
@@ -134,8 +173,6 @@ body {
 .app-pane { min-width: 0; min-height: 0; height: 100%; display: flex; flex-direction: column; gap: 0; overflow: hidden; background: var(--bg-canvas); }
 .app-pane.center, .app-pane.review-focus { position: relative; border: 0; }
 .app-pane-head { flex: 0 0 auto; min-width: 0; padding: 14px 18px 12px; border-bottom: 1px solid var(--border-subtle); background: #fff; }
-.tab-bar { flex: 0 0 46px; min-height: 46px; min-width: 0; display: flex; align-items: center; gap: 4px; padding: 0 18px; background: #fff; border-bottom: 1px solid var(--border-subtle); }
-.tab-bar .q-btn { min-height: 32px; border-radius: 5px; font-size: 13px; }
 
 /* Import is a real home screen, rather than an empty black player. */
 .workspace-empty .file-info, .workspace-empty .app-topbar .meta-pill,
@@ -146,7 +183,7 @@ body {
   display: block !important; overflow-y: auto; overflow-x: hidden; background: var(--bg-canvas);
 }
 .workspace-empty .clip-queue, .workspace-empty .review-console,
-.workspace-empty .review-focus > .tab-bar, .workspace-empty .frame-tools { display: none !important; }
+.workspace-empty .frame-tools { display: none !important; }
 .workspace-empty .review-focus { height: 100%; min-height: 650px; background: var(--bg-canvas); overflow: visible; }
 .workspace-empty .video-stage { flex: 1 0 auto; min-height: 100%; padding: 0 !important; overflow: visible !important; background: transparent; }
 .review-focus.is-empty .video-stage > :not(.workspace-intro) { display: none !important; }
@@ -244,16 +281,12 @@ body {
 .review-body .q-btn { min-height: 32px; }
 .review-body .q-btn__content { font-size: 13px; font-weight: 600; }
 .review-body .q-field { font-size: 13px; }
-.review-score .q-btn, .score-button { min-width: 48px; border: 1px solid transparent; border-radius: 6px; }
-.review-person { max-width: 180px; border: 1px solid #dfe4d8; border-radius: 6px; }
-.review-save { color: #9aa390; font-size: 11px; }
+.review-score .q-btn, .score-button { min-width: 48px; border: 1px solid transparent; border-radius: var(--radius); }
+.review-save { color: #9aa390; font-size: var(--fs-sm); }
 .review-save.save-ok { color: #4f8a67; }
 .review-save.save-pending { color: #b58a3c; }
 .review-save.save-error { color: #bb6552; }
-.review-actions { flex: 0 0 auto; min-width: 0; padding: 9px 16px 12px; }
-.review-actions .q-btn { min-height: 36px; font-weight: 600; }
-.review-keep { min-width: 126px; border-radius: 7px; }
-.review-reject { min-width: 94px; border: 1px solid #e5c9be; border-radius: 7px; }
+.review-reject { min-width: 94px; border: 1px solid #e5c9be; border-radius: var(--radius); }
 .evidence-panel { flex: 0 1 250px; min-width: 170px; max-height: 100%; overflow: auto; padding-left: 12px; border-left: 1px solid var(--border-subtle); }
 .evidence-dialog { width: min(640px, 92vw); max-height: 82vh; overflow: auto; padding: 24px; color: var(--text-primary); background: #fff; border: 1px solid var(--border-subtle); border-radius: 12px; }
 .evidence-content { max-height: 65vh; overflow: auto; }
@@ -362,8 +395,6 @@ body {
   .workspace-eyebrow { font-size: 8px; letter-spacing: .08em; }
   .app-topbar .detect-action { padding: 5px 10px; }
   .app-topbar .import-action { width: 28px; min-width: 28px; }
-  .tab-bar { gap: 2px; padding: 0 10px; }
-  .tab-bar .q-btn { padding: 4px 8px !important; font-size: 12px; }
   .review-summary, .review-fields { flex: 1 1 100%; min-width: 0; }
   .workspace-intro { padding: 30px 22px; }
   .intro-title { font-size: 34px; }
@@ -435,24 +466,17 @@ body {
   grid-area: head; min-height: 26px; padding: 0; background: transparent; border: 0;
   flex-wrap: nowrap; gap: 10px;
 }
-.workspace-loaded .review-status { flex: 1 1 auto; min-width: 0; font-size: 11px; color: #6b746c; }
-.workspace-loaded .review-cancel { font-size: 11px; min-height: 26px; }
+.workspace-loaded .review-status { flex: 1 1 auto; min-width: 0; font-size: var(--fs-xs); color: #6b746c; }
 .workspace-loaded .review-mini-bar { height: 4px; }
 .workspace-loaded .review-console > .review-body { display: contents !important; }
 .workspace-loaded .review-summary { grid-area: summary; flex: none; min-width: 0; gap: 1px; }
-.workspace-loaded .review-fields { grid-area: fields; flex: none; min-width: 0; gap: 4px; }
+.workspace-loaded .review-fields { grid-area: fields; flex: none; min-width: 0; gap: var(--gap-xs); }
 .workspace-loaded .review-time { color: var(--text-primary); }
 .workspace-loaded .review-verdict, .workspace-loaded .review-field-label { color: #8a9583; }
-.workspace-loaded .review-actions { grid-area: actions; display: flex; flex-direction: column; align-items: stretch; justify-content: center; gap: 4px; padding: 0; }
-.workspace-loaded .review-actions-main { display: flex; align-items: center; justify-content: center; flex-wrap: nowrap; gap: 4px; }
-.workspace-loaded .review-export { display: flex; align-items: center; justify-content: center; gap: 6px; min-width: 0; }
-.workspace-loaded .review-insert { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.workspace-loaded .review-insert-input { flex: 1 1 auto; min-width: 150px; }
-.workspace-loaded .review-insert .q-btn { min-height: 28px; font-size: 11px; }
-.workspace-loaded .review-export .q-btn { min-height: 26px; font-size: 11px; }
-.workspace-loaded .review-export .q-field { min-height: 28px; }
-.workspace-loaded .review-actions-main .q-btn { min-height: 31px; }
-.workspace-loaded .review-person { border-color: var(--border-strong); }
+.workspace-loaded .review-actions { grid-area: actions; display: flex; flex-direction: column; align-items: stretch; justify-content: center; gap: var(--gap-xs); padding: 0; }
+.workspace-loaded .review-actions-main { display: flex; align-items: center; justify-content: center; flex-wrap: nowrap; gap: var(--gap-xs); }
+/* 尺寸（高度/字号/圆角）只在下方「审核台唯一排版入口」里定义，
+   这里不再写第二遍——旧实现这里一套、下面又一套，靠书写顺序取胜。 */
 .workspace-loaded .review-focus.has-video > .video-stage {
   /* 审核台改为流式排在视频下方后，视频区回到「填满剩余空间」，
      容器查询高度由 flex 布局确定，不再做高度计算 */
@@ -478,14 +502,6 @@ body {
   background: rgba(18, 25, 20, .78); backdrop-filter: blur(14px); box-shadow: 0 8px 28px #0006;
 }
 .workspace-loaded .review-focus.has-video > .frame-tools:not(.frame-operations) .timeline-hint { display: none !important; }
-.workspace-loaded .tab-bar {
-  position: fixed; z-index: 16; inset: calc(var(--review-topbar-height) + 10px) 16px auto;
-  width: auto; min-height: 36px; height: 36px; gap: 5px; padding: 0;
-  border: 0; background: transparent; pointer-events: none;
-}
-.workspace-loaded .tab-bar > * { pointer-events: auto; }
-.workspace-loaded .tab-bar > :last-child { display: none !important; }
-.workspace-loaded .tab-bar .q-btn { min-height: 34px; padding: 4px 12px !important; border: 1px solid var(--border-subtle) !important; border-radius: 8px; font-size: 12px; background: #fff !important; box-shadow: 0 2px 10px #2639291f; }
 .workspace-loaded .app-banner.show { position: fixed; inset: var(--review-topbar-height) 0 auto; z-index: 32; width: 100vw; }
 .workspace-loaded .params-drawer { top: var(--review-topbar-height); bottom: var(--review-footer-height); z-index: 35; }
 .workspace-loaded .app-workspace > .clip-queue { background: #fff; }
@@ -496,7 +512,7 @@ body {
 .workspace-loaded .clip-row.selected, .workspace-loaded .clip-row.active { background: #fff0e7 !important; border-color: #ecb79a !important; }
 .workspace-loaded .clip-heading { color: var(--text-primary); }
 .workspace-loaded .clip-subline { color: var(--text-secondary); }
-.workspace-loaded .queue-close { color: var(--text-secondary) !important; }
+.workspace-loaded :is(.queue-close, .params-close) { color: var(--text-secondary) !important; }
 .workspace-loaded .q-field--outlined .q-field__control:before { border-color: #d9ded4 !important; }
 .workspace-loaded .q-field__native, .workspace-loaded .q-field__input { color: var(--text-primary) !important; }
 .workspace-loaded .q-linear-progress__track { background: #dfe4da !important; }
@@ -505,20 +521,31 @@ body {
   display: flex !important; width: min(390px, calc(100vw - 28px)); height: auto;
   border-left: 1px solid var(--border-subtle); box-shadow: -24px 0 64px #0002;
 }
-/* ===== 审核台紧凑排版（覆盖上面的宽松版式）=====
-   目标：标题行压到 20px、得分/归属/补录三行各 26px，整体约 125px；
-   左侧信息、中列控件、右列操作之间加竖向分隔线，分组更清晰。 */
+/* ===== 审核台：唯一排版入口（P0 合并 · P1 尺寸阶梯）=====
+   历史上有「基础版 / workspace-loaded 覆盖版 / 紧凑版」三层逐层覆盖，
+   同一选择器最多写过 16 次，改一条会被后面的同名声明悄悄盖掉。
+   现在尺寸只在这里定义，且一律引用令牌：
+     主操作（上一条 / 下一条 / 误报 / 得分）= --ctl-h (28)
+     次要操作（集锦 / 补录 / 字段行）      = --ctl-h-sm (24)
+     页头微件（取消 / 宫格）              = --ctl-h-xs (22)
+   新增控件请复用上面档位，不要写裸数值。 */
 .workspace-loaded .app-workspace > .review-console {
   padding: 6px 14px; grid-template-columns: minmax(126px, 1fr) auto 1fr;
   gap: 2px 12px;
 }
 .workspace-loaded .review-console > .app-pane-head { min-height: 20px; gap: 8px; }
 .workspace-loaded .review-console > .app-pane-head > .q-label:first-child {
-  font-size: 10.5px; font-weight: 650; letter-spacing: .14em; text-transform: uppercase;
+  font-size: var(--fs-sm); font-weight: 600; letter-spacing: .14em; text-transform: uppercase;
 }
-.workspace-loaded .review-console > .app-pane-head .q-btn { min-height: 22px; font-size: 10.5px; padding: 0 7px; }
-.workspace-loaded .review-status { font-size: 10.5px; }
-.workspace-loaded .review-cancel { font-size: 10.5px; min-height: 22px; padding: 0 8px; }
+.workspace-loaded .review-console > .app-pane-head .q-btn {
+  min-height: var(--ctl-h-xs); font-size: var(--fs-sm); padding: 0 7px;
+  border: 1px solid var(--border-subtle);
+}
+.workspace-loaded .review-status { font-size: var(--fs-xs); }
+.workspace-loaded .review-cancel {
+  font-size: var(--fs-sm); min-height: var(--ctl-h-xs); padding: 0 8px;
+  border: 1px solid var(--border-subtle);
+}
 .workspace-loaded .review-mini-bar { height: 3px; max-width: 64px; }
 
 .workspace-loaded .review-summary {
@@ -529,60 +556,107 @@ body {
 /* 左侧板块右侧的 2×2 宫格：原始预览 / 结果片段 + 补跑 AI / AI 详情 */
 .workspace-loaded .review-quick-grid {
   margin-left: auto; flex: 0 0 auto;
-  display: grid; grid-template-columns: repeat(2, minmax(88px, 1fr)); gap: 4px;
+  display: grid; grid-template-columns: repeat(2, minmax(88px, 1fr)); gap: var(--gap-xs);
   width: min(216px, 100%);
 }
 .workspace-loaded .review-quick-grid .q-btn {
-  width: 100%; min-height: 22px !important; padding: 0 7px !important;
-  font-size: 10.5px !important; border-radius: 5px;
+  width: 100%; min-height: var(--ctl-h-xs) !important; padding: 0 7px !important;
+  font-size: var(--fs-sm) !important; border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
 }
 .workspace-loaded .review-quick-grid .q-btn .q-icon { font-size: 13px; }
-.workspace-loaded .review-save { font-size: 10px; }
-.workspace-loaded .review-summary .workspace-eyebrow { font-size: 9.5px; letter-spacing: .12em; }
+.workspace-loaded .review-save { font-size: var(--fs-xs); }
+.workspace-loaded .review-summary .workspace-eyebrow {
+  font-size: var(--fs-sm); font-weight: 600; letter-spacing: .12em;
+}
 .workspace-loaded .review-time { font-size: 17px; font-weight: 700; line-height: 1.15; letter-spacing: .01em; }
-.workspace-loaded .review-verdict { font-size: 11.5px; line-height: 1.3; font-weight: 700; color: #6b746c; }
+.workspace-loaded .review-verdict { font-size: var(--fs-sm); line-height: 1.3; font-weight: 600; color: #6b746c; }
 /* 判定行：进球绿、误报红（含 ✓ / × 符号本身），AI 建议用琥珀色 */
-.workspace-loaded .review-verdict.verdict-keep { color: #2f7a52; background: #edf6f0; padding: 0 6px; border-radius: 4px; }
-.workspace-loaded .review-verdict.verdict-reject { color: #b5483e; background: #fdf1ef; padding: 0 6px; border-radius: 4px; }
+.workspace-loaded .review-verdict.verdict-keep { color: #2f7a52; background: #edf6f0; padding: 0 6px; border-radius: var(--radius-sm); }
+.workspace-loaded .review-verdict.verdict-reject { color: #b5483e; background: #fdf1ef; padding: 0 6px; border-radius: var(--radius-sm); }
 .workspace-loaded .review-verdict.verdict-ai { color: #a9782f; font-weight: 600; }
 
-.workspace-loaded .review-fields { gap: 4px; padding: 0 0 0 10px; }
-.workspace-loaded .review-field-label { min-width: 52px; font-size: 11px; }
-.workspace-loaded .review-fields .q-btn { min-height: 26px; font-size: 11px; padding: 0 8px; }
-.workspace-loaded .review-fields .q-btn__content { font-size: 11px; }
+/* --- 右：字段行（集锦 / 补录）---
+   同一套栅格：标签列定宽 40px、内容左对齐、gap 一致，两行起始边严格对齐 */
+.workspace-loaded .review-fields { gap: var(--gap-xs); padding: 0 0 0 10px; }
+.workspace-loaded .review-field-label { min-width: 52px; font-size: var(--fs-sm); }
+.workspace-loaded .review-fields .q-btn {
+  min-height: var(--ctl-h-sm); font-size: var(--fs-sm); padding: 0 8px; border-radius: var(--radius);
+}
+.workspace-loaded .review-fields .q-btn__content { font-size: var(--fs-sm); }
+.workspace-loaded .review-export,
+.workspace-loaded .review-insert {
+  display: flex; align-items: center; justify-content: flex-start;
+  gap: var(--gap); min-width: 0;
+}
+.workspace-loaded .review-export .review-field-label,
+.workspace-loaded .review-insert .review-field-label {
+  flex: 0 0 40px; min-width: 0; width: 40px; margin: 0;
+  font-size: var(--fs-sm); text-align: left;
+}
+.workspace-loaded .review-insert-input {
+  /* 与集锦行的人物下拉同宽（118px）：两行控件列宽一致，输入框不撑满整行 */
+  flex: 0 0 118px; width: 118px; min-width: 0; max-width: 118px; margin: 0;
+}
+.workspace-loaded .review-export .q-field { flex: 0 1 118px; min-width: 96px; margin: 0; }
+.workspace-loaded .review-export .q-field,
+.workspace-loaded .review-export .q-field__control { height: var(--ctl-h-sm); min-height: var(--ctl-h-sm); }
+.workspace-loaded .review-export .q-field__marginal { height: var(--ctl-h-sm); }
+.workspace-loaded .review-export .q-field__native { min-height: 0; padding: 0; font-size: var(--fs-sm); }
+.workspace-loaded .review-export .q-btn {
+  min-height: var(--ctl-h-sm); font-size: var(--fs-sm); padding: 0 8px; border-radius: var(--radius);
+  border: 1px solid var(--border-subtle);
+}
+/* 主操作（每行唯一）：实心橙底、无边框、唯一 700 字重 */
+.workspace-loaded .review-export .q-btn.export-action {
+  border-color: var(--accent); font-weight: 700;
+}
+.workspace-loaded .review-export .q-btn.export-action .q-btn__content { font-weight: 700; }
+.workspace-loaded .review-insert .q-field__control { min-height: var(--ctl-h-sm) !important; height: var(--ctl-h-sm); }
+.workspace-loaded .review-insert .q-field__marginal { height: var(--ctl-h-sm); }
+.workspace-loaded .review-insert .q-field__native { padding: 0; font-size: var(--fs-sm); }
+.workspace-loaded .review-insert .q-btn {
+  min-height: var(--ctl-h-sm); font-size: var(--fs-sm); padding: 0 8px; border-radius: var(--radius);
+  border: 1px solid var(--border-subtle);
+}
 
-.workspace-loaded .review-insert-input { flex: 0 0 200px; width: 200px; min-width: 0; max-width: 200px; }
-.workspace-loaded .review-insert .q-field__control { min-height: 26px !important; height: 26px; }
-.workspace-loaded .review-insert .q-field__marginal { height: 26px; }
-.workspace-loaded .review-insert .q-field__native { padding: 0; font-size: 11px; }
-.workspace-loaded .review-insert .q-btn { min-height: 26px; font-size: 10.5px; padding: 0 8px; }
-
+/* --- 中：导航 / 误报 / 本球得分 --- */
 .workspace-loaded .review-actions {
-  gap: 3px; padding: 0 10px; border-right: 1px solid var(--border-subtle);
+  gap: var(--gap-xs); padding: 0 10px; border-right: 1px solid var(--border-subtle);
   align-items: center;
 }
-.workspace-loaded .review-actions-main { gap: 6px; }
-/* 四宫格导航：上一条/下一条在上，进球/误报在下 */
+.workspace-loaded .review-actions-main { gap: var(--gap); }
+/* 导航宫格：上一条/下一条在上，误报整行在下（「✓ 进球」与得分重复，已移除） */
 .workspace-loaded .review-grid-nav {
   display: grid; grid-template-columns: repeat(2, minmax(84px, 1fr));
-  gap: 4px; flex: 0 0 auto;
+  gap: var(--gap-xs); flex: 0 0 auto;
 }
 .workspace-loaded .review-grid-nav .q-btn { width: 100%; min-width: 0; }
 .workspace-loaded .review-grid-nav .q-btn__content { justify-content: center; }
-.workspace-loaded .review-actions-main .q-btn { min-height: 28px; font-size: 11px; padding: 0 10px; }
-.workspace-loaded .review-actions-main .q-btn__content { font-size: 11px; }
-.workspace-loaded .review-export .q-btn { min-height: 24px; font-size: 10.5px; padding: 0 8px; }
-.workspace-loaded .review-export .q-field,
-.workspace-loaded .review-export .q-field__control { height: 24px; min-height: 24px; }
-.workspace-loaded .review-export .q-field__marginal { height: 24px; }
-.workspace-loaded .review-export .q-field__native { min-height: 0; padding: 0; font-size: 10.5px; }
-.workspace-loaded .review-export .review-field-label { min-width: 0; margin-right: 2px; font-size: 10.5px; }
+/* 次级操作统一「1px 边框 + 透明底」；× 误报属状态类，保留自己的浅红底+边框 */
+.workspace-loaded .review-grid-nav .q-btn:not(.review-reject) {
+  border: 1px solid var(--border-subtle);
+}
+.workspace-loaded .review-grid-nav .review-reject { grid-column: 1 / -1; }
+.workspace-loaded .review-score { justify-content: center; gap: var(--gap); }
+.workspace-loaded .review-score .review-field-label { min-width: 0; font-size: var(--fs-sm); }
+/* 主操作统一高度/字号：上一条、下一条、误报、1/2/3 分、未记分 */
+.workspace-loaded .review-actions-main .q-btn,
+.workspace-loaded .review-score .q-btn {
+  min-height: var(--ctl-h); font-size: var(--fs-sm); padding: 0 8px;
+  border-radius: var(--radius);
+}
+.workspace-loaded .review-actions-main .q-btn__content { font-size: var(--fs-sm); }
+/* 「未记分」是次级操作（透明底+边框），无边框纯文字按钮不再混排 */
+.workspace-loaded .review-score .score-clear { border: 1px solid var(--border-subtle); }
 
 /* ===== 标定（拖拽框选）=====
    入口浮在画面左上角，只在「已加载视频且还没标定」时出现；进入标定模式后
    光标变十字，未进入时点画面不会产生任何标定点（误触防护）。 */
+/* 标定入口已挪到顶栏正中（绝对定位居中，不参与顶栏 flex 排布） */
+.app-topbar { position: relative; }
 .calib-dock {
-  position: absolute; top: 10px; left: 16px; z-index: 6;
+  position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); z-index: 6;
   display: flex; align-items: center; gap: 8px;
   padding: 3px 10px 3px 4px; border-radius: 999px;
   background: rgba(255, 255, 255, .94); border: 1px solid var(--border-subtle);
@@ -601,7 +675,6 @@ body {
   .workspace-loaded .q-btn.queue-filter.filter-active { color: #b75328 !important; background: #fff0e7 !important; }
   .workspace-loaded .q-btn.queue-toggle { color: #394e48 !important; background: #fff !important; }
   .workspace-loaded.queue-open .q-btn.queue-toggle { color: #b75328 !important; background: #fff0e7 !important; }
-  .workspace-loaded .tab-bar .q-btn { color: var(--text-primary) !important; }
   .workspace-loaded .q-btn:is(:disabled, .disabled, [aria-disabled='true']) { color: #a8aea4 !important; background: #f0f1eb !important; border-color: #e4e7df !important; }
 }
 @media (max-width: 1100px) {
@@ -642,8 +715,6 @@ body {
   .workspace-loaded .review-summary { flex-direction: row; flex-wrap: wrap; align-items: baseline; column-gap: 8px; }
   .workspace-loaded .review-actions { gap: 3px; }
   .workspace-loaded .review-actions .q-btn { min-height: 29px; padding-inline: 7px; font-size: 11px; }
-  .workspace-loaded .tab-bar { inset-inline: 8px; }
-  .workspace-loaded .tab-bar .q-btn { padding-inline: 8px !important; }
   .workspace-loaded .review-focus.has-video > .frame-tools:not(.frame-operations) { width: calc(100vw - 16px); }
   .workspace-loaded .queue-toggle { min-width: 34px; width: 34px; padding: 4px; }
   .workspace-loaded .queue-toggle .q-btn__content { font-size: 0; gap: 0; }

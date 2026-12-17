@@ -205,8 +205,8 @@ def main_page():
     if (!r.width || !r.height) return;
     start = {x: ev.clientX, y: ev.clientY};
     band = document.createElement('div');
-    band.style.cssText = 'position:fixed;border:2px dashed #e56b36;' +
-      'background:rgba(229,107,54,0.12);border-radius:2px;pointer-events:none;' +
+    band.style.cssText = 'position:fixed;border:2px dashed var(--accent);' +
+      'background:var(--accent-weak);border-radius:2px;pointer-events:none;' +
       'z-index:2147483000;display:none';
     document.body.appendChild(band);
     ev.preventDefault();
@@ -255,6 +255,35 @@ def main_page():
 })();
 </script>
 ''')
+    # 侧滑面板点「旁边」自动收起：设置抽屉（.params-drawer.open）与片段队列
+    # （.app-shell.queue-open）都是 fixed 覆盖层；点击面板外（且不在浮层菜单/对话框里、
+    # 不是对应的开启按钮）时，代为点击各自的关闭按钮 —— 走正常事件链，状态仍归服务端。
+    ui.add_body_html('''
+<script>
+(function () {
+  if (window.__bballSideDismiss) return;
+  window.__bballSideDismiss = true;
+  document.addEventListener('pointerdown', function (ev) {
+    var t = ev.target;
+    if (!t || !t.closest) return;
+    // 下拉菜单 / 对话框 / 通知 / 提示是挂在 body 下的浮层，点它们不算点「旁边」
+    if (t.closest('.q-menu, .q-dialog, .q-notifications, .q-tooltip, .q-drawer')) return;
+    var drawer = document.querySelector('.params-drawer.open');
+    if (drawer && !t.closest('.params-drawer')
+        && !t.closest('.settings-action, .import-action')) {
+      var pb = drawer.querySelector('.params-close');
+      if (pb) { pb.click(); return; }
+    }
+    var shell = document.querySelector('.app-shell');
+    if (!shell || !shell.classList.contains('queue-open')) return;
+    if (!t.closest('.clip-queue') && !t.closest('.queue-toggle')) {
+      var qb = document.querySelector('.queue-close');
+      if (qb) qb.click();
+    }
+  }, true);
+})();
+</script>
+''')
 
     def _tab_style(active):
         if active:
@@ -262,12 +291,12 @@ def main_page():
                     'border: 1px solid var(--border-subtle); padding: 4px 12px; '
                     'border-radius: 7px; font-size: 12.5px;')
         return ('color: var(--text-secondary); background: transparent; '
-                'border: 1px solid transparent; padding: 4px 12px; '
+                'border: 1px solid var(--border-subtle); padding: 4px 12px; '
                 'border-radius: 7px; font-size: 12.5px;')
 
     def _chip_style(active):
         if active:
-            return ('color: #171412; background: var(--accent); '
+            return ('color: var(--on-accent); background: var(--accent); '
                     'border: 1px solid var(--accent); border-radius: 5px; '
                     'padding: 1px 9px; font-size: 11.5px; min-height: 0;')
         return ('color: var(--text-secondary); background: transparent; '
@@ -323,12 +352,12 @@ def main_page():
                 ui.timer(1.0, _do_restart_service, once=True)
 
             with ui.row().classes('w-full items-center gap-2 px-3 py-2').style(
-                    'flex-shrink: 0; background: rgba(239, 68, 68, 0.12); border-bottom: 1px solid #EF4444;'):
+                    'flex-shrink: 0; background: var(--err-weak); border-bottom: 1px solid var(--err-soft);'):
                 ui.icon('error', color='red-5').classes('text-sm flex-shrink-0')
                 ui.label(f'{YOLO_SELFCHECK["msg"]} | 请检查显卡驱动/CUDA 环境后重启服务').classes(
-                    'text-xs flex-1').style('color: #FCA5A5')
+                    'text-xs flex-1').style('color: var(--err)')
                 ui.button('重启服务', on_click=lambda: restart_dialog.open()).props('dense unelevated').classes(
-                    'text-xs flex-shrink-0').style('background: #EF4444; color: white')
+                    'text-xs flex-shrink-0').style('background: var(--err-soft); color: white')
 
             with ui.dialog() as restart_dialog, ui.card().classes('w-80'):
                 ui.label('确认重启服务？').classes('text-sm font-bold')
@@ -338,7 +367,7 @@ def main_page():
                     ui.button('取消', on_click=restart_dialog.close).props('flat').classes(
                         'text-xs').style('color: var(--text-secondary)')
                     ui.button('确认重启', on_click=_on_confirm_restart).classes('text-xs').style(
-                        'background: #EF4444; color: white')
+                        'background: var(--err-soft); color: white')
 
         # ====== 顶栏（56px）======
         with ui.row().classes('app-topbar w-full'):
@@ -355,6 +384,13 @@ def main_page():
             meta_duration = ui.label('—').classes('meta-pill')
             meta_res = ui.label('—').classes('meta-pill')
             meta_fps = ui.label('—').classes('meta-pill')
+            # 标定入口：从视频画面左上角挪到顶栏正中（绝对居中，不挤压左右两侧）
+            with ui.row().classes('calib-dock items-center gap-2') as calib_dock:
+                calib_toggle = ui.button(
+                    '框选篮筐', icon='crop_free',
+                    on_click=lambda: _toggle_calib()).props('flat dense no-caps')
+                calib_dock_hint = ui.label('').classes('calib-dock-hint')
+            calib_dock.set_visibility(False)
             ui.space()
             pending_pill = ui.label('待审 0').classes('pending-pill')
             ui.button(icon='add', on_click=lambda: _set_drawer(True)).props(
@@ -370,7 +406,7 @@ def main_page():
             # AI 复核独立任务：仅在复核运行/排队时出现，取消只影响复核（P1-5）
             verify_stop_btn = ui.button('取消复核', on_click=lambda: _on_cancel_verify()).props(
                 'flat dense no-caps').classes('text-xs hidden').style(
-                'color: #f59e0b; border: 1px solid rgba(245, 158, 11, 0.4);')
+                'color: var(--warn-soft); border: 1px solid var(--warn-border);')
 
         # ====== 错误横幅（P1-6：错误统一走横幅，状态栏只留简短进度）======
         with ui.row().classes('app-banner w-full') as app_banner:
@@ -426,25 +462,8 @@ def main_page():
 
             # ---------- 中：播放器 ----------
             with ui.column().classes('app-pane center review-focus is-empty') as review_focus:
-                with ui.row().classes('tab-bar w-full'):
-                    def _on_tab_hl():
-                        # 切回集锦时恢复播放（切走时被 pause，回来若只切可见性就停在原地）
-                        _show_right_pane('highlights')
-                        highlights_video_el.run_method('play')
-                    _tab_hl = ui.button('集锦', on_click=_on_tab_hl).props(
-                        'flat dense no-caps').style(_tab_style(False)).classes(add='hidden')
-                    _tabs.update({'highlights': _tab_hl})
-                    cur_tc_label = ui.label('—').classes('text-[11.5px] font-mono').style(
-                        'color: var(--text-secondary)')
                 with ui.column().classes('video-stage w-full flex-1 items-center justify-center gap-0').style(
                         'min-height: 0; padding: 14px 18px; overflow: hidden;'):
-                    # 标定入口：只在「已加载视频且还没标定」时出现（误触防护第一层）
-                    with ui.row().classes('calib-dock items-center gap-2') as calib_dock:
-                        calib_toggle = ui.button(
-                            '框选篮筐', icon='crop_free',
-                            on_click=lambda: _toggle_calib()).props('flat dense no-caps')
-                        calib_dock_hint = ui.label('').classes('calib-dock-hint')
-                    calib_dock.set_visibility(False)
                     with ui.column().classes('workspace-intro items-center') as workspace_intro:
                         with ui.column().classes('welcome-layout gap-0'):
                             with ui.row().classes('welcome-hero items-center no-wrap'):
@@ -585,7 +604,10 @@ def main_page():
                         with ui.element('div').classes('review-quick-grid'):
                             _tab_preview = ui.button('原始预览', on_click=lambda: _show_right_pane('preview')).props(
                                 'flat dense no-caps').style(_tab_style(True))
-                            _tab_result = ui.button('结果片段', on_click=lambda: _show_right_pane('result')).props(
+                            _tab_result = ui.button(
+                                '结果片段',
+                                on_click=lambda: (_show_right_pane('result'),
+                                                  _refresh_result_cards())).props(
                                 'flat dense no-caps').style(_tab_style(False))
                             _tabs.update({'preview': _tab_preview, 'result': _tab_result})
                             # 单球补跑：只给当前预览的这一球重跑复核（不动其它片段）
@@ -597,67 +619,68 @@ def main_page():
                             review_evidence = ui.button(
                                 'AI 详情', icon='analytics',
                                 on_click=lambda: _open_evidence()).props('flat dense no-caps')
+                            # 集锦视图：并入审核台视图切换组（原悬浮在视频上方左上的 tab-bar 已移除），
+                            # 只有生成过集锦后才显示（默认 hidden 不占格）
+                            def _on_tab_hl():
+                                # 切回集锦时恢复播放（切走时被 pause，回来若只切可见性就停在原地）
+                                _show_right_pane('highlights')
+                                highlights_video_el.run_method('play')
+                            _tab_hl = ui.button('集锦', on_click=_on_tab_hl).props(
+                                'flat dense no-caps').style(_tab_style(False)).classes('hidden')
+                            _tabs.update({'highlights': _tab_hl})
                     with ui.column().classes('review-fields gap-2'):
-                        with ui.row().classes('items-center gap-2 w-full'):
-                            ui.label('本球得分').classes('review-field-label')
-                            score_buttons = {}
-                            for pts in (1, 2, 3):
-                                score_buttons[pts] = ui.button(f'{pts} 分',
-                                    on_click=lambda e, n=pts: _on_set_points(_sel_idx(), n)).props(
-                                    'unelevated no-caps').classes('score-button')
-                            score_clear = ui.button('未记分', on_click=lambda: _on_set_points(_sel_idx(), 0)).props(
-                                'flat dense no-caps').classes('score-clear')
-                        with ui.row().classes('items-center gap-2 w-full'):
-                            ui.label('进球归属').classes('review-field-label')
-                            review_person = ui.button('选择人物', icon='person_outline',
-                                on_click=lambda: _on_person_clip(_sel_idx())).props(
-                                'flat dense no-caps').classes('review-person')
-                            review_export = ui.button('导出本球', icon='file_download',
-                                on_click=lambda: _on_export_clip(_sel_idx())).props(
-                                'flat dense no-caps').classes('text-xs')
+                        # 进球归属：打分后自动弹人物框（见 _on_set_points），
+                        # 卡片上也有 👤 按钮可随时改，这里不再占一行
+                        # 集锦导出行：原在中间按钮列，挪到右列
+                        # （导出按人物筛选，与归属是同一组语义）
+                        with ui.row().classes('review-export w-full items-center gap-2 hidden') as export_row:
+                            ui.label('集锦').classes('review-field-label')
+                            hl_person_select = ui.select(
+                                {'': '全部人物'}, value='').props('dense outlined standout').classes(
+                                'export-person text-[11px]').style('max-width: 118px;')
+                            ui.button('导出集锦', on_click=lambda: _on_highlights()).props(
+                                'flat dense no-caps').classes('export-action text-[11px] font-bold').style(
+                                'background: var(--accent); color: #fff;')
+                            ui.button('整场集锦', on_click=lambda: _on_fullgame_highlights()).props(
+                                'flat dense no-caps').classes('text-[11px]').style(
+                                'color: var(--text-secondary); border: 1px solid var(--border-subtle);').tooltip(
+                                '合并文件夹内全部视频（四节）导出：按当前人物筛选，输出 '
+                                '{文件夹名}-{人物}-highlights.mp4')
+                            ui.button('打开输出目录', on_click=lambda: _open_output_dir()).props(
+                                'flat dense no-caps').classes('text-[11px] shrink-0').style(
+                                'color: var(--text-secondary);')
                         # 漏检补录：放在「进球归属」下面，补录与审核同一视线
                         with ui.row().classes('review-insert w-full items-center gap-2 hidden') as insert_row:
                             ui.label('补录').classes('review-field-label')
                             insert_input = ui.input(
-                                placeholder='例：4:16.5 或 256.5'
+                                placeholder='4:16.5 / 256.5'
                             ).classes('review-insert-input').props('dense outlined').on(
                                 'keydown.enter', lambda: _on_insert_goal())
                             insert_btn = ui.button('插入进球', on_click=lambda: _on_insert_goal()).props(
                                 'flat dense no-caps').classes('review-insert-btn')
                             insert_undo_btn = ui.button('撤销', on_click=lambda: _on_remove_manual()).props(
                                 'flat dense no-caps').classes('review-insert-undo')
-                # 右列：审核按钮 + 集锦导出（导出借用按钮下方空白，不再单独占一行）
+                # 中列：上一条/下一条 + 误报，下面一行「本球得分」
+                # （得分原本在右列，挪到中间与 × 误报同一视线；「✓ 进球」与得分重复已去掉）
                 with ui.column().classes('review-actions w-full gap-1'):
                     with ui.row().classes('review-actions-main w-full items-center gap-2'):
-                        # 四宫格：上一条/下一条在上，进球/误报在下
                         with ui.element('div').classes('review-grid-nav'):
                             review_prev = ui.button('← 上一条', on_click=lambda: _navigate_clip(-1)).props(
                                 'flat dense no-caps').classes('review-prev text-xs')
                             review_next = ui.button('下一条 →', on_click=lambda: _navigate_clip(1)).props(
                                 'flat dense no-caps').classes('review-next text-xs')
-                            review_keep = ui.button('✓ 进球', on_click=lambda: _on_mark_clip(_sel_idx(), 'mark_keep')).props(
-                                'unelevated no-caps').classes('review-keep')
+                            # 误报放在导航下方整行：判误报后会自动跳到下一条（审核流水线节奏）
                             review_reject = ui.button('× 误报', on_click=lambda: _on_mark_clip(_sel_idx(), 'mark_reject')).props(
                                 'unelevated no-caps').classes('review-reject')
-                        review_next_pending = ui.button('下一条待审 →', on_click=lambda: _focus_next_pending()).props(
-                            'flat dense no-caps').classes('text-[11px] shrink-0').style(
-                            'color: var(--accent); border: 1px solid #ecb79a;')
-                    with ui.row().classes('review-export w-full items-center gap-2 hidden') as export_row:
-                        ui.label('集锦').classes('review-field-label')
-                        hl_person_select = ui.select(
-                            {'': '全部人物'}, value='').props('dense outlined standout').classes(
-                            'export-person text-[11px]').style('max-width: 118px;')
-                        ui.button('导出集锦', on_click=lambda: _on_highlights()).props(
-                            'flat dense no-caps').classes('export-action text-[11px] font-bold').style(
-                            'background: var(--accent); color: #fff;')
-                        ui.button('整场集锦', on_click=lambda: _on_fullgame_highlights()).props(
-                            'flat dense no-caps').classes('text-[11px]').style(
-                            'color: var(--accent); border: 1px solid #ecb79a;').tooltip(
-                            '合并文件夹内全部视频（四节）导出：按当前人物筛选，输出 '
-                            '{文件夹名}-{人物}-highlights.mp4')
-                        ui.button('打开输出目录', on_click=lambda: _open_output_dir()).props(
-                            'flat dense no-caps').classes('text-[11px] shrink-0').style(
-                            'color: var(--text-secondary);')
+                    with ui.row().classes('review-score w-full items-center gap-2'):
+                        ui.label('本球得分').classes('review-field-label')
+                        score_buttons = {}
+                        for pts in (1, 2, 3):
+                            score_buttons[pts] = ui.button(f'{pts} 分',
+                                on_click=lambda e, n=pts: _on_set_points(_sel_idx(), n)).props(
+                                'unelevated no-caps').classes('score-button')
+                        score_clear = ui.button('未记分', on_click=lambda: _on_set_points(_sel_idx(), 0)).props(
+                            'flat dense no-caps').classes('score-clear')
 
         with ui.dialog() as evidence_dialog, ui.card().classes('evidence-dialog'):
             with ui.row().classes('w-full items-center justify-between'):
@@ -671,9 +694,8 @@ def main_page():
                     'padding: 13px 15px; border-bottom: 1px solid var(--border-subtle); flex: 0 0 auto;'):
                 ui.label('参数').classes('text-sm font-bold').style('color: var(--text-primary)')
                 ui.space()
-                ui.button('关闭', on_click=lambda: _set_drawer(False)).props(
-                    'flat dense no-caps').classes('text-[11.5px]').style(
-                    'color: var(--text-secondary); border: 1px solid var(--border-subtle);')
+                ui.button(icon='close', on_click=lambda: _set_drawer(False)).props(
+                    'flat dense round').classes('params-close').tooltip('关闭')
             with ui.column().classes('w-full flex-1 overflow-y-auto gap-2').style(
                     'min-height: 0; padding: 14px 15px;'):
                 ui.label('视频源').classes('cfg-group w-full')
@@ -764,12 +786,12 @@ def main_page():
 
                         def _sync_diff_threshold(auto_on):
                             # 直接用 .style 切颜色，比 classes(add/remove) 更稳
-                            _cyan = '#22D3EE'
+                            _accent = 'var(--accent)'
                             _gray = 'var(--text-secondary)'
                             if auto_on:
                                 diff_threshold.props('disable')
                                 diff_threshold_label.set_text('帧差阈值: 自动（预热后计算）')
-                                diff_threshold.style(f'color: {_cyan}')
+                                diff_threshold.style(f'color: {_accent}')
                             else:
                                 diff_threshold.props(remove='disable')
                                 diff_threshold_label.set_text(f'帧差阈值: {diff_threshold.value}')
@@ -866,6 +888,8 @@ def main_page():
     # 当前右栏显示的面板（页级）：timer 里的"后台任务进度自动接管"要先看它，
     # 否则每 0.4s 无条件切 progress 会把本页正在播放的片段/集锦顶掉。
     _right_pane = {"mode": "preview"}
+    # P1 实时出片：记录上次渲染时的片段数，检测中数量变化才重建列表
+    _live_clip_n = {"n": 0}
     # 结果播放器当前已加载的片段路径：同路径再次点击时不再 set_source
     # （每次换源都要注销旧媒体路由、销毁并重建浏览器解码管线，连续审核尤卡）
     _result_src = {"path": None}
@@ -941,6 +965,15 @@ def main_page():
             frame_selector_strip.classes(remove='calibrating')
         # 补录输入行独立同步（见 _sync_insert_row 的说明）
         _sync_insert_row()
+        # 进「结果片段」时若还没有正在播的片段 → 自动播当前选中行，
+        # 否则 <video> 没有源，用户看到的就是一块黑屏
+        if mode == 'result' and _result_src["path"] is None:
+            try:
+                _auto_idx = _list_sel.get("idx")
+                if _auto_idx is not None:
+                    ui.timer(0, lambda: _on_preview_clip(_auto_idx), once=True)
+            except Exception:
+                pass
         # 顶部 tab 高亮跟随四态（progress 时三段都不选中）
         _sync_tab_styles(mode)
 
@@ -1775,11 +1808,16 @@ def main_page():
         state.clear_live('detect')  # 任务结束：进度槽清空，timer 复位运行态 UI
         # 无论成功/失败都刷新卡片：失败路径 run_detect 已清空 state，
         # 不刷新会残留上一个视频的卡片（点击预览静默无效）
-        _refresh_result_cards()
-        # 批量模式下用「开始识别」只跑当前一场时，列表里的完成标记也要同步，
-        # 否则这一场已经识别完，下拉框仍显示「✓ 已标定」，用户以为没有结果可审
-        if state.batch_files:
-            _refresh_batch_list()
+        # 刷新页面/关标签会让旧页面 client 失效：收尾只是 UI 刷新（结果已落历史），
+        # 吞掉 RuntimeError 避免日志里留下误导性堆栈（与批量结束同一口径）
+        try:
+            _refresh_result_cards()
+            # 批量模式下用「开始识别」只跑当前一场时，列表里的完成标记也要同步，
+            # 否则这一场已经识别完，下拉框仍显示「✓ 已标定」，用户以为没有结果可审
+            if state.batch_files:
+                _refresh_batch_list()
+        except RuntimeError:
+            pass
 
     # ===== 人物分类对话框（页面级创建一次；内容每次打开时重建） =====
     with ui.dialog() as person_dlg, ui.card().classes('p-4 gap-3 w-96'):
@@ -1787,6 +1825,10 @@ def main_page():
     # persistent：禁止点遮罩/ESC 关闭（与断点对话框同一防御口径）
     person_dlg.props('persistent')
     _person_dlg_idx = {"idx": None}
+    # 删除人物确认框（页面级一次创建，内容每次打开重建）
+    with ui.dialog() as person_del_dlg, ui.card().classes('p-4 gap-3 w-80'):
+        person_del_body = ui.column().classes('w-full gap-2')
+    person_del_dlg.props('persistent')
 
     async def _person_apply(name: str):
         """应用人物分类：写 clip + 持久化历史 labels.persons，刷新卡片。"""
@@ -1796,7 +1838,9 @@ def main_page():
         if idx is None:
             return
         # 全局模式下有任务运行时拒绝（与 √/× 标记同一规则：避免与检测线程竞态）
-        if _cards_video["path"] is None and _refuse_if_busy():
+        # 例外：检测进行中允许分类（P1 边跑边审，标注收尾补写历史）
+        if (_cards_video["path"] is None and _refuse_if_busy()
+                and state.live_progress.get("detect") is None):
             return
         vp = _cards_video["path"]  # 取值在 await 之前：后续状态变化不应改变本次操作对象
         clips = _cards_clips()
@@ -1858,27 +1902,73 @@ def main_page():
             ui.label('👤 人物分类').classes('text-base font-bold')
             ui.label(f'片段 {ts:.1f}s' + (f' · 当前: {cur}' if cur else ' · 未分类')).classes(
                 'text-xs').style('color: var(--text-secondary)')
+
+            async def _do_delete_person(name: str):
+                # 关闭两层对话框：确认框 + 人物框（归属已变，需重建卡片与检查器）
+                person_del_dlg.close()
+                person_dlg.close()
+                _person_dlg_idx["idx"] = None
+                try:
+                    from nicegui import run
+                    ok, cleared, _ = await run.io_bound(state.remove_person, name)
+                except Exception as e:
+                    _set_status(f'❌ 删除人物失败: {e}', 'err')
+                    return
+                if not ok:
+                    _set_status(f'❌ 删除人物「{name}」失败', 'err')
+                    return
+                try:
+                    _refresh_result_cards()
+                except RuntimeError:
+                    pass
+                _set_status(f'已删除人物「{name}」，清理历史归属 {cleared} 条', 'info')
+
+            def _ask_delete_person(name: str):
+                person_del_body.clear()
+                with person_del_body:
+                    ui.label(f'删除人物「{name}」？').classes('text-base font-bold')
+                    ui.label('会从人物名单移除，并清除所有场次里该人物的归属标注；'
+                             '进球/误报/得分标记不受影响。').classes('text-xs').style(
+                        'color: var(--text-secondary)')
+                    with ui.row().classes('w-full justify-end gap-2 mt-1'):
+                        ui.button('取消', on_click=person_del_dlg.close).props(
+                            'ripple flat dense no-caps').classes('text-xs').style(
+                            'color: var(--text-secondary)')
+                        ui.button('删除', on_click=lambda e, n=name: _do_delete_person(n)).props(
+                            'unelevated dense no-caps').classes('text-xs').style(
+                            'background: var(--err); color: #fff')
+                person_del_dlg.open()
+
             if in_video:
                 ui.label('本视频人物').classes('text-xs').style('color: var(--text-secondary)')
                 with ui.row().classes('w-full flex-wrap gap-1'):
                     for p in in_video:
                         _c = color_map.get(p, _PERSON_PALETTE[0])
                         _sel = (p == cur)
-                        ui.button(p, on_click=lambda e, name=p: _person_apply(name)).classes(
-                            'text-xs rounded-full px-3 py-1 no-caps').props('ripple flat dense').style(
-                            f'color: {_c[0]}; '
-                            f'border: 1px solid {_c[0]}; '
-                            f'background: {_c[1] if _sel else "transparent"}')
+                        with ui.row().classes('items-center gap-0 no-wrap').style(
+                                f'border: 1px solid {_c[0]}; border-radius: 999px; '
+                                f'background: {_c[1] if _sel else "transparent"};'):
+                            ui.button(p, on_click=lambda e, name=p: _person_apply(name)).classes(
+                                'text-xs no-caps').props('ripple flat dense').style(
+                                f'color: {_c[0]}; padding: 2px 4px 2px 10px;')
+                            ui.button(icon='close', on_click=lambda e, name=p: _ask_delete_person(name)).props(
+                                'ripple flat dense round size=sm').classes('text-xs').style(
+                                f'color: {_c[0]}; padding: 2px; min-height: 0;').tooltip('删除该人物')
             if others:
                 ui.label('其他场次人物').classes('text-xs').style('color: var(--text-secondary)')
                 with ui.row().classes('w-full flex-wrap gap-1'):
                     for p in others:
                         _sel = (p == cur)
-                        ui.button(p, on_click=lambda e, name=p: _person_apply(name)).classes(
-                            'text-xs rounded-full px-3 py-1 no-caps').props('ripple flat dense').style(
-                            'color: var(--text-secondary); '
-                            f'border: 1px solid {"var(--accent)" if _sel else "var(--border-subtle)"}; '
-                            f'background: {"var(--accent-muted)" if _sel else "transparent"}')
+                        with ui.row().classes('items-center gap-0 no-wrap').style(
+                                f'border: 1px solid {"var(--accent)" if _sel else "var(--border-subtle)"}; '
+                                f'border-radius: 999px; '
+                                f'background: {"var(--accent-muted)" if _sel else "transparent"};'):
+                            ui.button(p, on_click=lambda e, name=p: _person_apply(name)).classes(
+                                'text-xs no-caps').props('ripple flat dense').style(
+                                'color: var(--text-secondary); padding: 2px 4px 2px 10px;')
+                            ui.button(icon='close', on_click=lambda e, name=p: _ask_delete_person(name)).props(
+                                'ripple flat dense round size=sm').classes('text-xs').style(
+                                'color: var(--text-secondary); padding: 2px; min-height: 0;').tooltip('删除该人物')
             with ui.row().classes('w-full items-center gap-2'):
                 new_name = ui.input(placeholder='输入新人物名').props('dense outlined').classes(
                     'flex-1').style('color: var(--text-primary)')
@@ -1944,9 +2034,9 @@ def main_page():
     def _mark_btn_style(on, kind):
         """√/× 按钮的两种外观（on=已标记）。与建卡时写死的样式同一份口径。"""
         if kind == 'keep':
-            _fg, _bd, _bg = 'var(--ok)', 'rgba(63, 128, 93, 0.5)', 'rgba(63, 128, 93, 0.08)'
+            _fg, _bd, _bg = 'var(--ok)', 'var(--ok-border)', 'var(--ok-weak)'
         else:
-            _fg, _bd, _bg = 'var(--err)', 'rgba(239, 68, 68, 0.7)', 'rgba(239, 68, 68, 0.12)'
+            _fg, _bd, _bg = 'var(--err)', 'var(--err-border)', 'var(--err-weak)'
         return (f'color: {_fg if on else "var(--text-secondary)"}; '
                 f'border: 1px solid {_bd if on else "var(--border-subtle)"}; '
                 f'background: {_bg if on else "transparent"}')
@@ -1960,9 +2050,9 @@ def main_page():
         """
         _bg = 'var(--accent-muted)' if selected else 'var(--bg-surface)'
         if mark == 'keep':
-            _bd, _op = '1px solid rgba(34, 197, 94, 0.6)', '1'
+            _bd, _op = '1px solid var(--ok-border)', '1'
         elif mark == 'reject':
-            _bd, _op = '1px solid rgba(239, 68, 68, 0.5)', '0.55'
+            _bd, _op = '1px solid var(--err-border)', '0.55'
         elif selected:
             _bd, _op = '1px solid var(--accent)', '1'
         else:
@@ -2096,12 +2186,12 @@ def main_page():
             row.clear()
             with row:
                 ui.label(f'√ {st["n_keep"]}' + (f'（AI {st["n_auto_keep"]}）' if st["n_auto_keep"] else '')
-                         ).classes('text-[10.5px] font-bold').style('color: #22c55e')
+                         ).classes('text-[10.5px] font-bold').style('color: var(--ok-soft)')
                 ui.label(f'× {st["n_reject"]}' + (f'（AI {st["n_auto_rej"]}）' if st["n_auto_rej"] else '')
                          ).classes('text-[10.5px] font-bold').style('color: var(--err)')
                 ui.label(f'待确认 {st["n_pending"]}' if st["n_pending"] else '全部已判定').classes(
                     'text-[10.5px] font-bold' if st["n_pending"] else 'text-[10.5px]').style(
-                    'color: #f59e0b' if st["n_pending"] else 'color: var(--text-secondary)')
+                    'color: var(--warn-soft)' if st["n_pending"] else 'color: var(--text-secondary)')
                 for p, n in sorted(st['person_counts'].items()):
                     _c = st['person_colors'].get(p, _PERSON_PALETTE[0])
                     _pp = st['person_points'].get(p) or 0
@@ -2281,8 +2371,8 @@ def main_page():
         """
         if clip.get("source") == "manual":
             return ('手动',
-                    'color: #a8c6ff; border: 1px solid rgba(79, 140, 255, 0.45); '
-                    'background: rgba(79, 140, 255, 0.14)',
+                    'color: var(--info-soft); border: 1px solid var(--info-border); '
+                    'background: var(--info-weak)',
                     '人工插入的进球（检测漏检补录）')
         _score = clip.get("verify_score")
         if _score is None:
@@ -2299,17 +2389,17 @@ def main_page():
         _lo = goal_verifier.reject_threshold()
         if clip.get("auto"):
             return (f'AI ✓ {_score:.2f}',
-                    'color: #22c55e; border: 1px solid rgba(34, 197, 94, 0.5); '
-                    'background: rgba(34, 197, 94, 0.12)',
+                    'color: var(--ok-soft); border: 1px solid var(--ok-border); '
+                    'background: var(--ok-weak)',
                     f'四臂集成分 {_score:.3f} ≥ {_hi:.2f} → 自动确认，人工可直接跳过{_note}')
         if clip.get("auto_reject"):
             return (f'AI × {_score:.2f}',
-                    'color: var(--err); border: 1px solid rgba(239, 68, 68, 0.45); '
-                    'background: rgba(239, 68, 68, 0.10)',
+                    'color: var(--err); border: 1px solid var(--err-border); '
+                    'background: var(--err-weak)',
                     f'四臂集成分 {_score:.3f} < {_lo:.2f} → 模型判为误报，人工可直接跳过{_note}')
         return (f'AI ? {_score:.2f}',
-                'color: #f59e0b; border: 1px solid rgba(245, 158, 11, 0.55); '
-                'background: rgba(245, 158, 11, 0.12)',
+                'color: var(--warn-soft); border: 1px solid var(--warn-border); '
+                'background: var(--warn-weak)',
                 f'四臂集成分 {_score:.3f} 落在 {_lo:.2f}–{_hi:.2f} 之间 → 中间带，需人工确认{_note}')
 
     def _select_row(idx, defer_inspector=False):
@@ -2378,11 +2468,11 @@ def main_page():
     def _render_review_evidence(clip, idx):
         evidence_body.clear()
         with evidence_body:
-            _arms = [('集成分', clip.get('score'), '#22d3ee'),
-                     ('LGBM', clip.get('score_lgbm'), '#4f8cff'),
-                     ('斑块 B', clip.get('score_b'), '#22c55e'),
-                     ('流速 flow', clip.get('score_flow'), '#a78bfa'),
-                     ('网兜 VM', clip.get('score_vm'), '#f59e0b')]
+            _arms = [('集成分', clip.get('score'), 'var(--accent)'),
+                     ('LGBM', clip.get('score_lgbm'), 'var(--info)'),
+                     ('斑块 B', clip.get('score_b'), 'var(--ok-soft)'),
+                     ('流速 flow', clip.get('score_flow'), 'var(--accent-cool)'),
+                     ('网兜 VM', clip.get('score_vm'), 'var(--warn-soft)')]
             _valid = [(name, val, color) for name, val, color in _arms if val is not None]
             if _valid:
                 with ui.column().classes('insp-card w-full gap-2'):
@@ -2439,20 +2529,14 @@ def main_page():
         target = visible[(pos + delta) % len(visible)]
         asyncio.create_task(_on_preview_clip(target))
 
-    def _focus_next_pending():
+    def _next_visible_after(idx):
+        """idx 之后的下一个可见片段（到底回卷）；无可见片段返回 None。"""
         clips = _cards_clips()
         visible = [i for i, clip in enumerate(clips) if _clip_visible(clip)]
         if not visible:
-            _set_status('当前列表没有片段', 'info')
-            return
-        current = _list_sel.get('idx')
-        after = [i for i in visible if isinstance(current, int) and i > current]
-        wrapped = [i for i in visible if i not in after]
-        target = next((i for i in after + wrapped if _eff_mark(clips[i]) is None), None)
-        if target is None:
-            _set_status('当前列表没有待审核片段', 'info')
-            return
-        asyncio.create_task(_on_preview_clip(target))
+            return None
+        later = [i for i in visible if isinstance(idx, int) and i > idx]
+        return later[0] if later else visible[0]
 
     def _review_saving():
         _review_save.update(busy=True, text='正在保存…', error=False)
@@ -2476,24 +2560,21 @@ def main_page():
         idx = _list_sel.get('idx')
         clips = _cards_clips()
         valid = isinstance(idx, int) and 0 <= idx < len(clips)
-        for control in (review_keep, review_reject, score_clear, review_person,
-                        review_export, review_evidence, *score_buttons.values()):
+        for control in (review_reject, score_clear,
+                        review_evidence, *score_buttons.values()):
             control.set_enabled(valid)
         visible = [i for i, clip in enumerate(clips) if _clip_visible(clip)]
         review_prev.set_enabled(valid and len(visible) > 1)
         review_next.set_enabled(valid and len(visible) > 1)
-        review_next_pending.set_enabled(any(_eff_mark(clips[i]) is None for i in visible))
         if not valid:
             review_position.set_text('还没有选中片段')
             review_time.set_text('—')
             try:
                 insp_tc_label.set_text('—')
-                cur_tc_label.set_text('—')
             except Exception:
                 pass
             review_verdict.set_text('从右侧队列选择片段')
             review_verdict.classes(remove='verdict-keep verdict-reject verdict-ai')
-            review_person.set_text('选择人物')
             review_ai_score.classes(add='hidden')
             for button in score_buttons.values():
                 button.classes(add='score-idle', remove='score-selected')
@@ -2518,7 +2599,6 @@ def main_page():
             pass
         try:
             insp_tc_label.set_text(_tc)
-            cur_tc_label.set_text(_tc)
         except Exception:
             pass
         if mark == 'keep':
@@ -2537,7 +2617,6 @@ def main_page():
             verdict = '待人工审核'
             review_verdict.classes(remove='verdict-keep verdict-reject verdict-ai')
         review_verdict.set_text(verdict)
-        review_person.set_text(f'👤 {clip.get("person") or "选择人物"}')
         try:
             for pts, button in score_buttons.items():
                 active = int(clip.get('points') or 0) == pts
@@ -2691,6 +2770,9 @@ def main_page():
             _sync_inspector()
             return
         export_row.classes(remove='hidden')  # 有结果时显示导出按钮
+        # 补录行与集锦行同一可见性口径：有片段就该能补录。
+        # 旧实现只在加载/切面板时同步，刷新后自动恢复的场次会一直藏着补录行
+        _sync_insert_row()
         st = _stats_payload()
         _sync_person_options(st)
         # 选中态：当前选中行不在可见集合里时，落到第一行
@@ -2796,8 +2878,11 @@ def main_page():
 
     async def _on_preview_clip(idx):
         # 全局模式下有任务运行时拒绝：检测线程可能正在 clear/extend clips，
-        # 与本地取片段的时机竞态（快照模式只读快照，安全）
-        if _cards_video["path"] is None and _refuse_if_busy():
+        # 与本地取片段的时机竞态（快照模式只读快照，安全）。
+        # 例外：检测进行中允许播放——P1 实时出片时片段列表只追加不重建，
+        # 已落盘的片段可以安全预览（否则「边跑边审」根本点不开）
+        if (_cards_video["path"] is None and _refuse_if_busy()
+                and state.live_progress.get("detect") is None):
             return
         vp = _cards_video["path"]
         _clips = _cards_clips()
@@ -2892,7 +2977,10 @@ def main_page():
 
     async def _on_mark_clip(idx, action):
         # 快照模式随时可标（只改快照 dict）；全局模式有任务运行时拒绝（会与检测线程冲突）
-        if _cards_video["path"] is None and _refuse_if_busy():
+        # 例外：检测进行中照样可标（P1 边跑边审）——片段列表只追加不重建，标注先落内存，
+        # 历史在收尾时由 detection._flush_pending_labels 补写；批量/加载/集锦仍拒绝。
+        if (_cards_video["path"] is None and _refuse_if_busy()
+                and state.live_progress.get("detect") is None):
             return
         vp = _cards_video["path"]  # 取值在 await 之前：本次操作对象不该被后续状态变化改掉
         _clips = _cards_clips()
@@ -2937,10 +3025,18 @@ def main_page():
         # 打标是操作确认类反馈：再给一个短 toast，底栏文字不抢眼
         _ok = not (status.startswith('❌') or '失败' in status)
         _toast(status, 'ok' if _ok else 'err')
+        # 误报落盘后自动跳下一条（人工审核的主流节奏：连续判 ×）。
+        # 目标按"被点的那一行之后"算，而不是当前选中项——待审筛选下这一行
+        # 已被删掉、选中项被清空，用选中项会跳到第二条
+        if _ok and action == 'mark_reject':
+            _nxt = _next_visible_after(idx)
+            if _nxt is not None:
+                asyncio.create_task(_on_preview_clip(_nxt))
 
     async def _on_set_points(idx, pts):
         """人工给该球打 1/2/3 分（0 = 清除）。设分即记为 √，统计按 √ 片段求和。"""
-        if _cards_video["path"] is None and _refuse_if_busy():
+        if (_cards_video["path"] is None and _refuse_if_busy()
+                and state.live_progress.get("detect") is None):
             return
         vp = _cards_video["path"]
         _clips = _cards_clips()
@@ -2967,6 +3063,10 @@ def main_page():
             return
         _set_status(status, 'info')
         _review_saved(status)
+        # 打分即视为进球 → 紧接着弹人物归属，省掉「再点一次选择人物」。
+        # 只在落盘成功且确实记了分时弹（清除得分不弹），刚点完的 idx 直接复用
+        if pts and not (status.startswith('❌') or '失败' in status):
+            _on_person_clip(idx)
 
     async def _on_highlights():
         vp = _cards_video["path"]
@@ -3206,17 +3306,17 @@ def main_page():
                         'flex: 0 0 9%; color: var(--text-primary);')
                     ui.label(str(n_pending)).classes('text-[12.5px] font-mono').style(
                         f'flex: 0 0 9%; '
-                        f'color: {"#f59e0b" if n_pending else "var(--text-secondary)"};')
+                        f'color: {"var(--warn-soft)" if n_pending else "var(--text-secondary)"};')
                     with ui.row().classes('items-center gap-1').style('flex: 1; min-width: 0;'):
                         ui.label(f'含人工 {n_manual}').classes(
                             'text-[10.5px] rounded-full px-1.5').style(
-                            'color: #a8c6ff; border: 1px solid rgba(79, 140, 255, 0.35); '
-                            'background: rgba(79, 140, 255, 0.14);')
+                            'color: var(--info-soft); border: 1px solid var(--info-border); '
+                            'background: var(--info-weak);')
                         if n_pending:
                             ui.label(f'{n_pending} 待审').classes(
                                 'text-[10.5px] rounded-full px-1.5').style(
-                                'color: #f59e0b; border: 1px solid rgba(245, 158, 11, 0.35); '
-                                'background: rgba(245, 158, 11, 0.12);')
+                                'color: var(--warn-soft); border: 1px solid var(--warn-border); '
+                                'background: var(--warn-weak);')
                     ui.label(_when).classes('text-[11.5px] font-mono').style(
                         'flex: 0 0 17%; color: var(--text-secondary);')
                     ui.button('打开').props('flat dense no-caps').classes('text-[11px]').style(
@@ -3362,6 +3462,13 @@ def main_page():
                 progress_bar.set_value(d["pct"] / 100)
                 progress_text.set_text('检测中...' if d["pct"] < 80 else '生成预览片段...')
                 progress_detail.set_text(d["msg"])
+                # P1 实时出片：检测跑着的过程中，用户切到「结果片段」页时，
+                # 每新增一个进球就增量刷新一次列表（进度页不受影响）
+                if _right_pane["mode"] == 'result' and _cards_video["path"] is None:
+                    _n_now = len(state.last_goal_clips)
+                    if _n_now != _live_clip_n["n"]:
+                        _live_clip_n["n"] = _n_now
+                        _refresh_result_cards()
                 # 进度同步到底栏（P1-6：进度→状态栏；右侧面板保留详细阶段）
                 result_status.set_text(f'{d["pct"]:.0f}% · {d["msg"]}')
             else:
@@ -3371,6 +3478,13 @@ def main_page():
                     detect_btn.set_text('开始识别')
                     detect_btn.enable()
             b = state.live_progress["batch"]
+            # 非检测期停留在「结果片段」页：片段数变化（后台复核/历史变化）时也补一次
+            if (d is None and b is None and _right_pane["mode"] == 'result'
+                    and _cards_video["path"] is None):
+                _n_idle = len(state.last_goal_clips)
+                if _n_idle != _live_clip_n["n"]:
+                    _live_clip_n["n"] = _n_idle
+                    _refresh_result_cards()
             if b is not None:
                 if _CANCEL_REQ["batch"]:
                     if batch_run_btn.text != '正在取消...':

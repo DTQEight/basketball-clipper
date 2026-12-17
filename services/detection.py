@@ -655,6 +655,37 @@ def _sync_marks(video_path, clips, write_manual=True):
     return n_keep, n_reject
 
 
+def _flush_pending_labels(video_path):
+    """补写「检测期间点过的人工标注」（P1 边跑边审）。
+
+    检测途中点 √/× · 得分、分类时历史记录还没落盘，update_history_labels 必然
+    失败，标注只留在内存（刷新即丢）。这些点击由 state.queue_pending_label 暂存，
+    这里在 add_history 写完记录之后统一补写：manual_scope = 暂存过的 ts，
+    范围外的旧标签（上一轮的 √/×）原样保留。
+
+    返回成功写入的条数（0 = 没有暂存或写入失败）。
+    """
+    pend = state.take_pending_labels(video_path)
+    if not pend:
+        return 0
+    kept = [ts for ts, v in pend.items() if v.get("mark") == "keep"]
+    deleted = [ts for ts, v in pend.items() if v.get("mark") == "reject"]
+    persons = {ts: v["person"] for ts, v in pend.items() if "person" in v}
+    points_map = {ts: v.get("points") or 0 for ts, v in pend.items() if "points" in v}
+    try:
+        ok = state.update_history_labels(
+            video_path, kept, deleted, person_map=persons or None,
+            manual_scope=list(pend.keys()), points_map=points_map or None)
+    except Exception as e:
+        ok = False
+        log.warning(f"[LIVE MARK] 检测期间标注补写失败: {e}")
+    if not ok:
+        log.warning(f"[LIVE MARK] 检测期间 {len(pend)} 条人工标注未能补写")
+        return 0
+    log.info(f"[LIVE MARK] 已补写检测期间的人工标注 {len(pend)} 条")
+    return len(pend)
+
+
 def parse_ts(text):
     """把用户输入的时间点解析成秒：'256.5' / '4:16.5' / '1:04:16.5'。
 
@@ -1323,6 +1354,46 @@ def run_detect(start_frame, end_frame, ball_conf, min_gap_sec,
 
         _report(15, f'开始检测 {n_frames} 帧...')
         reader = VideoReader(video_path)
+        # ===== P1 实时出片：进球一确认就切片，边跑边审 =====
+        # 检测循环只把新确认的 ts 入队（每帧一次 len 比较，成本可忽略），
+        # 切片丢给独立线程串行做：实测 ffmpeg 1.5 s/球，而进球速率约
+        # 1.6 球/分钟，占用率 <5%，不拖慢 96 f/s 的检测主循环。
+        # 生成的片段直接追加进 state.last_goal_clips，UI 轮询即可增量渲染。
+        import queue as _queue
+        import threading as _threading
+        _inc_q: "_queue.Queue" = _queue.Queue()
+        _inc_stop = _threading.Event()
+        _inc_stamp = int(time.time())
+
+        def _inc_worker():
+            while True:
+                try:
+                    _ts = _inc_q.get(timeout=0.2)
+                except _queue.Empty:
+                    if _inc_stop.is_set():
+                        return
+                    continue
+                if _ts is None:
+                    return
+                try:
+                    _made = _generate_preview_clips(
+                        video_path, [float(_ts)], 0, total, fps, total, _inc_stamp)
+                except Exception as _e:
+                    log.warning(f"[INCR] 实时切片失败 {float(_ts):.1f}s: {_e}")
+                    continue
+                if not _made:
+                    continue
+                for _c in _made:
+                    _ts_c = float(_c.get("ts", _ts))
+                    if not any(abs(float(x.get("ts", -1)) - _ts_c) < 0.05
+                               for x in state.last_goal_clips):
+                        state.last_goal_clips.append(_c)
+                if not any(abs(float(x) - float(_ts)) < 0.05 for x in state.last_goals):
+                    state.last_goals.append(float(_ts))
+
+        _inc_thread = _threading.Thread(target=_inc_worker, name="incr-slice", daemon=True)
+        _inc_thread.start()
+        _inc_seen = len(detector.goals)
         # 跳帧检测：每 N 帧跑一次 YOLO，跳过的帧复用上一帧 ball_pos（只跑 diff）
         # 篮球下落速度 ~8m/s，30fps 下每帧位移 <0.3m，连续 2 帧丢失不会漏检
         _yolo_step = max(1, int(yolo_step))
@@ -1408,6 +1479,12 @@ def run_detect(start_frame, end_frame, ball_conf, min_gap_sec,
                         ball_frame, ball_pos = _last_ball
                 detector.feed(ball_pos, fidx, fps, frame=frame,
                               ball_frame=ball_frame, frame_roi=_pending_roi)
+                # 新确认的进球 → 交给实时切片线程（只取增量，O(新增)）
+                _ng = len(detector.goals)
+                if _ng > _inc_seen:
+                    for _g in detector.goals[_inc_seen:]:
+                        _inc_q.put(_g)
+                    _inc_seen = _ng
                 processed += 1
                 # 该帧已完整 feed：恢复点 = 下一帧（存 fidx 会让恢复时重复 feed 此帧）
                 _resume_frame = fidx + 1
@@ -1465,6 +1542,14 @@ def run_detect(start_frame, end_frame, ball_conf, min_gap_sec,
                     _debug_last_processed = processed
         finally:
             reader.close()
+
+        # 主循环结束：让实时切片线程排空队列再收尾（断点续跑时队列可能有积压）。
+        # 取消场景不陪着排空——否则用户点了取消还要等十几秒才响应
+        _inc_cancelled = state.cancel_event.is_set()
+        if _inc_cancelled:
+            _inc_stop.set()
+        _inc_q.put(None)
+        _inc_thread.join(timeout=15 if _inc_cancelled else 180)
 
         # YOLO 失败率报警：推理环境损坏（如驱动升级后旧进程 CUDA 上下文失效）时，
         # 结果不可信（所有候选进球都会被 YOLO 确认拒绝），直接报错让用户重启服务
@@ -1531,16 +1616,18 @@ def run_detect(start_frame, end_frame, ball_conf, min_gap_sec,
         # 后续尚未开始的切片，已完成的片段保留。
         if not _cancelled_in_loop:
             _report(80, '生成预览片段...')
-            state.last_goal_clips.clear()
+            # P1：实时切片已经生成的片段保留，只补缺口（按 ts 去重）
+            _done_ts = {round(float(c.get("ts", -1)), 3) for c in state.last_goal_clips}
             state.kept_goal_indices.clear()
 
             _stamp = int(time.time())
+            _todo = [g for g in goals if round(float(g), 3) not in _done_ts]
             try:
                 state.last_goal_clips.extend(
                     # 片段边界用完整区间 _orig_start（而非恢复后的 start）：
                     # 恢复点之前检测到的进球若距恢复点超过 3 秒，片段会被
                     # _cut_one 的边界钳制直接丢弃（进球卡片无预览、集锦缺球）
-                    _generate_preview_clips(video_path, goals, _orig_start, end,
+                    _generate_preview_clips(video_path, _todo, _orig_start, end,
                                             fps, total, _stamp, progress_callback=_report,
                                             cancel_check=state.cancel_event.is_set)
                 )
@@ -1552,6 +1639,11 @@ def run_detect(start_frame, end_frame, ball_conf, min_gap_sec,
                 # _missing_previews 在状态文本里提示。
                 log.error(f"[PREVIEW FAIL] 预览片段生成异常"
                           f"（保留已切片段，继续收尾）: {e}")
+            # 实时切片与补切的片段混在一起，按进球时间排序保证卡片顺序
+            try:
+                state.last_goal_clips.sort(key=lambda c: float(c.get("ts", 0)))
+            except Exception:
+                pass
             _t_slice_done = time.time()
             _sess["timing"]["slice_sec"] = round(_t_slice_done - _t1, 1)
 
@@ -1815,6 +1907,13 @@ def run_detect(start_frame, end_frame, ball_conf, min_gap_sec,
             _k, _r = _sync_marks(video_path, state.last_goal_clips, write_manual=False)
             log.info(f"[VERIFY] 自动 √ 已同步（√ {_k} · × {_r} / "
                      f"{len(state.last_goal_clips)} 个片段）")
+        # ===== 检测期间点过的人工标注补写（P1 边跑边审）=====
+        # 必须放在 add_history 之后（此前没有历史记录可写），且只覆盖暂存过的 ts
+        _n_live = _flush_pending_labels(video_path)
+        if _n_live and any(c.get("mark") for c in state.last_goal_clips):
+            # 有 √/× 时 kept 索引要重算（导出集锦只取 √），否则收尾阶段被 clear
+            # 过的 kept_goal_indices 会让集锦少球
+            _refresh_kept_indices()
         # ===== 落盘阶段耗时 + 场次状态（P1-6）=====
         _t_persist = time.time()
         _sess["timing"]["persist_sec"] = round(_t_persist - _t2, 1)
@@ -2097,6 +2196,12 @@ def clip_action(action, idx, video_path=None, person=None, points=None,
         except Exception as e:
             _ok_person = False
             log.warning(f"[PERSON] 人物分类落盘异常: {e}")
+        if not _ok_person and state.current_task() == 'detect':
+            # 检测途中历史记录还没落盘（收尾才 add_history）：先暂存，
+            # 收尾 _flush_pending_labels 补写（P1 边跑边审）
+            state.queue_pending_label(
+                history_path or video_path or state.video_state["path"],
+                ts, person=name)
         # 跨视频复用：登记进全局人物名单（最近使用在前；空名不登记）
         if name:
             try:
@@ -2107,7 +2212,8 @@ def clip_action(action, idx, video_path=None, person=None, points=None,
         shown = name if name else "已清除分类"
         msg = f"第 {idx+1} 个片段（{ts:.1f}s）→ {shown}"
         if not _ok_person:
-            msg += "（⚠ 未能写入历史，重启后会丢失）"
+            msg += ("（检测中，收尾自动写入历史）" if state.current_task() == 'detect'
+                    else "（⚠ 未能写入历史，重启后会丢失）")
         return None, msg
     elif action == "set_points":
         # 得分：1/2/3 分；0/None = 清除。设了分就视为进球（√），
@@ -2128,10 +2234,16 @@ def clip_action(action, idx, video_path=None, person=None, points=None,
         kept.update(i for i, c in enumerate(clips) if c.get("mark") == "keep")
         _saved = _persist_marks(history_path or video_path or state.video_state["path"],
                                 clips, points_map={ts: pts})
+        if not _saved and state.current_task() == 'detect':
+            # 检测途中历史未落盘：暂存得分（含顺带的 √），收尾补写
+            state.queue_pending_label(
+                history_path or video_path or state.video_state["path"],
+                ts, mark=clip.get("mark"), points=pts)
         shown = f'{pts} 分' if pts else '已清除得分'
         msg = f'第 {idx+1} 个片段（{ts:.1f}s）→ {shown}'
         if not _saved:
-            msg += '（⚠ 未能写入历史，重启后会丢失）'
+            msg += ('（检测中，收尾自动写入历史）' if state.current_task() == 'detect'
+                    else '（⚠ 未能写入历史，重启后会丢失）')
         return None, msg
     elif action in ("mark_keep", "mark_reject"):
         # √/× 仅做标记，不删除片段（列表保持完整，导出集锦只取 √）
@@ -2153,6 +2265,13 @@ def clip_action(action, idx, video_path=None, person=None, points=None,
         kept.update(i for i, c in enumerate(clips) if c.get("mark") == "keep")
         # 标签飞轮：按来源分流落盘（与 _sync_marks 同一个出口，见 _persist_marks）
         _saved = _persist_marks(history_path or video_path or state.video_state["path"], clips)
+        if not _saved and state.current_task() == 'detect':
+            # 检测途中历史未落盘（收尾才 add_history）：暂存这次点击，收尾补写。
+            # 暂存的是"点击后的值"，连点取消（mark=None）也照样记，收尾才能把
+            # 范围里的旧值清掉（manual_scope 内以暂存值为准）
+            state.queue_pending_label(
+                history_path or video_path or state.video_state["path"],
+                ts, mark=clip.get("mark"))
         sym = {"keep": "√ 确认", "reject": "× 误报"}.get(clip["mark"], "已取消标记")
         # 提示里的计数含模型判定（人工只需知道"这一场现在有多少 √ / ×"）
         n_keep = sum(1 for c in clips if c.get("mark") == "keep")
@@ -2160,7 +2279,8 @@ def clip_action(action, idx, video_path=None, person=None, points=None,
         msg = (f"第 {idx+1} 个片段（{ts:.1f}s）{sym} | "
                f"√ {n_keep} · × {n_reject} · 待标 {len(clips) - n_keep - n_reject}")
         if not _saved:
-            msg += " | ⚠ 标签未能写入历史，重启后会丢失"
+            msg += (' | 检测中，收尾自动写入历史' if state.current_task() == 'detect'
+                    else " | ⚠ 标签未能写入历史，重启后会丢失")
         return None, msg
     return None, ""
 
@@ -2752,12 +2872,14 @@ def _on_load_history_impl(idx_choice, progress_callback, ai_backfill=True):
                 n_person += 1
         if n_person:
             log.info(f"[LOAD] persons matched: {n_person}")
-    # 得分回填（1/2/3 分）：键同样是 str(round(ts,3))
+    # 得分回填（1/2/3 分）：get_labels 已把键转回 float ts，这里必须按 float 查；
+    # 旧实现用 str(ts) 查 float 键，永远匹配不上 —— 重启后手动分数全丢的根因
     points_map = labels.get("points") or {}
     if points_map:
         n_pts = 0
         for c in state.last_goal_clips:
-            _p = points_map.get(str(round(float(c["ts"]), 3)))
+            ts = round(float(c["ts"]), 3)
+            _p = points_map.get(ts, points_map.get(str(ts)))
             if _p:
                 try:
                     c["points"] = int(_p)

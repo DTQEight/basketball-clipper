@@ -741,6 +741,88 @@ def add_person(name) -> bool:
         return False
 
 
+def remove_person(name):
+    """从全局名单删除人物，并清除所有历史/内存片段中的该人物归属。
+
+    必须连同历史 labels.persons 一起清：启动时的 harvest_persons_from_history
+    会从历史归属回填全局名单，只删 persons.json 的话名字下次启动就会复活。
+    只清人物归属（labels.persons），进球/误报/得分等其它标注不受影响。
+    返回 (ok, cleared_history_count, scrubbed_memory_clips)。
+    """
+    name = (str(name) or "").strip()
+    if not name:
+        return False, 0, 0
+    # 1) 全局名单
+    try:
+        persons = load_persons()
+        if name in persons:
+            persons = [p for p in persons if p != name]
+            _atomic_write_json(PERSONS_FILE, persons, indent=2)
+    except Exception as e:
+        logging.getLogger("state").warning(f"[WARN] 删除人物名单失败: {e}")
+        return False, 0, 0
+    # 2) 所有历史记录里的归属标注（只写回有命中的文件）
+    cleared = 0
+    try:
+        if os.path.isdir(HISTORY_DIR):
+            for fname in os.listdir(HISTORY_DIR):
+                if not fname.endswith(".json"):
+                    continue
+                fpath = os.path.join(HISTORY_DIR, fname)
+                try:
+                    with open(fpath, "r", encoding="utf-8") as f:
+                        r = json.load(f)
+                except Exception:
+                    continue
+                if not isinstance(r, dict):
+                    continue
+                lab = r.get("labels")
+                pmap = lab.get("persons") if isinstance(lab, dict) else None
+                if not isinstance(pmap, dict):
+                    continue
+                hits = [k for k, v in pmap.items() if str(v or "").strip() == name]
+                if not hits:
+                    continue
+                for k in hits:
+                    pmap.pop(k, None)
+                try:
+                    _atomic_write_json(fpath, r, indent=2)
+                    cleared += len(hits)
+                except Exception as e:
+                    logging.getLogger("state").warning(
+                        f"[WARN] 清理历史人物归属失败 {fname}: {e}")
+    except Exception as e:
+        logging.getLogger("state").warning(f"[WARN] 扫描历史人物归属失败: {e}")
+    # 3) 内存场次（含当前显示的 last_goal_clips 别名，它们共享同一 clips 列表）
+    scrubbed = 0
+    try:
+        seen = set()
+        for s in sessions.values():
+            for c in (s.get("clips") or []):
+                if id(c) in seen:
+                    continue
+                seen.add(id(c))
+                if str(c.get("person") or "").strip() == name:
+                    c["person"] = None
+                    scrubbed += 1
+    except Exception:
+        pass
+    # 4) 检测途中暂存的标注（尚未落盘）
+    try:
+        with _pending_labels_lock:
+            for per_vid in _pending_labels.values():
+                if not isinstance(per_vid, dict):
+                    continue
+                for entry in per_vid.values():
+                    if isinstance(entry, dict) and str(entry.get("person") or "").strip() == name:
+                        entry["person"] = ""
+    except Exception:
+        pass
+    logging.getLogger("state").info(
+        f"[PERSONS] 删除人物「{name}」：清理历史归属 {cleared} 条、内存片段 {scrubbed} 条")
+    return True, cleared, scrubbed
+
+
 def harvest_persons_from_history() -> int:
     """从所有历史记录的 labels.persons 存量收集人物名，合并进全局名单（幂等）。
 
@@ -895,6 +977,61 @@ def _find_history_record(records, video_path):
     hits = [i for i, r in enumerate(records)
             if r.get("video") and os.path.basename(r["video"]) == base]
     return hits[0] if len(hits) == 1 else None
+
+
+# ============ 检测期间的人工标注暂存（P1 边跑边审）============
+# 历史记录要到检测收尾才由 add_history 落盘，检测途中点 √/× 时
+# update_history_labels 找不到记录只能返回 False：标注留在内存，刷新/切场即丢。
+# 这里按视频路径暂存"这次运行期间点过的人工标注"，收尾 add_history 之后由
+# detection._flush_pending_labels 统一补写（只对暂存过的 ts 负责，不动旧标签）。
+_pending_labels = {}
+_pending_labels_lock = threading.Lock()
+
+
+def _pending_key(video_path):
+    """暂存键：规范化路径（同一视频的不同写法要落到同一条）。"""
+    try:
+        return os.path.normcase(os.path.abspath(str(video_path)))
+    except Exception:
+        return str(video_path)
+
+
+def queue_pending_label(video_path, ts, mark=None, person=None, points=None):
+    """暂存一条检测期间的人工标注（mark/person/points 只传本次改的字段）。"""
+    if video_path is None or ts is None:
+        return
+    try:
+        key_ts = round(float(ts), 3)
+    except (TypeError, ValueError):
+        return
+    entry = {}
+    if mark is not None:
+        entry["mark"] = mark or None
+    if person is not None:
+        entry["person"] = str(person)
+    if points is not None:
+        try:
+            entry["points"] = int(points or 0)
+        except (TypeError, ValueError):
+            entry["points"] = 0
+    with _pending_labels_lock:
+        buf = _pending_labels.setdefault(_pending_key(video_path), {})
+        buf.setdefault(key_ts, {}).update(entry)
+
+
+def take_pending_labels(video_path):
+    """取走并清空该视频的暂存标注：{ts: {mark/person/points}}。"""
+    with _pending_labels_lock:
+        return _pending_labels.pop(_pending_key(video_path), {})
+
+
+def clear_pending_labels(video_path=None):
+    """丢弃暂存标注（video_path=None 清空全部）。"""
+    with _pending_labels_lock:
+        if video_path is None:
+            _pending_labels.clear()
+        else:
+            _pending_labels.pop(_pending_key(video_path), None)
 
 
 def _merge_manual_scope(old_list, new_set, manual_scope):

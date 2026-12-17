@@ -295,32 +295,45 @@ class VideoReader:
         # demux + codec_context.decode 替代 container.decode：逐 packet try/except
         # 跳过损坏的 NAL（与 read_frame 同一容错策略，保证检测流程也能处理损坏视频）
         cc = self.stream.codec_context
-        try:
-            for p in self.container.demux(self.stream):
-                try:
-                    for f in cc.decode(p):
-                        cur_pts = f.pts if f.pts is not None else 0
-                        fidx = int(round((cur_pts - self.start_pts) * self.tb * self.fps))
-                        if fidx < start:
-                            continue
-                        if fidx >= end:
-                            return
-                        if (fidx - start) % batch != 0:
-                            continue
-                        yield fidx, f.to_ndarray(format="bgr24")
-                except Exception:
-                    # 跳过损坏 NAL（兼容开头损坏但后续数据完好的视频）。
-                    # 计数暴露给调用方：全程 0 帧 + 全量错误 → 判定解码失败
-                    self.decode_errors += 1
-                    continue
-        except Exception:
-            # 容器层 demux 错误：多为截断文件读越过真实数据末尾
-            # （如 "partial file"）。没有更多可解数据，计数后停止迭代——
-            # 已解出的帧仍然有效，由调用方按 decode_errors>0 决定如何告警。
-            # 旧实现此处异常直接穿出迭代器，打崩 run_detect 主循环
-            # （断电录制/拷贝中断的 mp4 尾部常缺数据）。
-            self.decode_errors += 1
-            return
+        # 容器层异常重试：Y:/网络盘偶发读抖动也会让 demux 抛 "partial file"，
+        # 旧实现一次异常就 return，等于一次瞬时读错误把整场标记成"截断"，
+        # 后半场进球全部丢掉（2026.12.17-2nd 实测：文件本身 57603 帧完好，
+        # 那次只在 1521 帧处抽到一次读错误）。改为「seek 到断点之后续读」，
+        # 连续多次仍失败才判定真截断。
+        last_fidx = start - 1
+        retries = 0
+        while True:
+            finished = False
+            try:
+                for p in self.container.demux(self.stream):
+                    try:
+                        for f in cc.decode(p):
+                            cur_pts = f.pts if f.pts is not None else 0
+                            fidx = int(round((cur_pts - self.start_pts) * self.tb * self.fps))
+                            if fidx < start:
+                                continue
+                            if fidx >= end:
+                                return
+                            if (fidx - start) % batch != 0:
+                                continue
+                            yield fidx, f.to_ndarray(format="bgr24")
+                            last_fidx = fidx
+                    except Exception:
+                        # 跳过损坏 NAL（兼容开头损坏但后续数据完好的视频）。
+                        # 计数暴露给调用方：全程 0 帧 + 全量错误 → 判定解码失败
+                        self.decode_errors += 1
+                        continue
+                finished = True
+            except Exception:
+                # 容器层 demux 错误：截断文件越过真实末尾，或网络盘读抖动
+                self.decode_errors += 1
+            if finished or last_fidx + 1 >= end or retries >= 8:
+                return
+            retries += 1
+            try:
+                self.seek(min(last_fidx + 1, end - 1))
+            except Exception:
+                return
 
     def close(self):
         if self.container:
