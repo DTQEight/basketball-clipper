@@ -1,11 +1,23 @@
 ; ============================================================
 ;  篮球进球集锦助手 - Inno Setup 安装脚本
 ;
-;  用法:
-;    ISCC.exe installer\basketball-clipper.iss
+;  编译器（必须用 Inno Setup 7.x，别用 6.x）:
+;    本机路径: %LOCALAPPDATA%\Programs\Inno Setup 7\ISCC.exe
+;    原因: 官方 6.x 安装包不带简体中文语言文件 Languages\ChineseSimplified.isl，
+;          用 6.x 编译会在 [Languages] 直接报
+;          "Couldn't open include file ...\Languages\ChineseSimplified.isl"；
+;          7.x 起才内置 ChineseSimplified.isl / ChineseTraditional.isl。
+;
+;  用法（cwd 必须是仓库根）:
+;    1) 先出 PyInstaller onedir 载荷:
+;       env\Scripts\python.exe -m PyInstaller build_exe.spec --noconfirm
+;    2) 再编译安装包:
+;       "%LOCALAPPDATA%\Programs\Inno Setup 7\ISCC.exe" installer\basketball-clipper.iss
+;    单次编译约 16 分钟（LZMA2 固实压缩 5 GB 载荷）
 ;
 ;  产物:
-;    dist\installer\BasketballClipper-Setup-<版本>.exe
+;    dist\installer\BasketballClipper-Setup-<版本>.exe（约 2.2 GB，
+;    超过 GitHub Release 单文件 2 GiB 上限，只能手动分发）
 ;
 ;  说明:
 ;    载荷使用 dist\basketball-clipper\ (PyInstaller onedir 目录版)
