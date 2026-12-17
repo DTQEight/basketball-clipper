@@ -54,6 +54,7 @@ weights/*.pt
 *.pt
 
 # 本地模型快照目录（训练前/训练后留档，含大权重；只留本地，不进仓库）
+training/_archive/
 training/_model_backup_*/
 training/_model_trained_*/
 training/backup/

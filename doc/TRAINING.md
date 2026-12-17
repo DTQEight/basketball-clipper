@@ -50,6 +50,64 @@
 
 - **LightGBM 文本模型**（`model_lgbm.txt`、`model_vm_lgbm.txt`）在 `.gitattributes` 里固定 `-text`：解析器遇到 `\r` 会 `abort()`（进程级崩溃、`try/except` 拦不住）
 - **入库**：训练集与 OOF 留档（`dataset_v1.json`、`oof_*.jsonl`、`refresh_*.json`、模型与 meta）
-- **不入库**：帧块 / 各臂特征 / Flow crops（约 3.5 GB + 11.2 GB），均可由脚本重生成；`training/_model_backup_*/`、`training/_model_trained_*/` 为本地留档
+- **不入库**：帧块 / 各臂特征 / Flow crops，均可由脚本重生成；`training/_archive/` 为本地归档（重复副本 / 旧模型快照）
 - **显存预算**：GTX 1650 4GB —— YOLO batch 1、视觉三臂 batch 4、B 臂 16 帧 × 224
 - 训练脚本覆写 `model_temporal_meta.json` 时必须**读-改-写**（整表覆盖会丢掉 `ensemble` 段，线上三带阈值与权重会静默回落默认值）
+
+## 6. 训练数据资产清单
+
+### 线上运行时读取（勿动）
+
+| 文件 | 规模 | 说明 |
+|---|---|---|
+| `model_lgbm.txt` + `model_meta.json` | 0.7 MB / 1 KB | A 臂 LGBM 与特征名表（特征顺序以 meta 为准） |
+| `model_b_simclr.pt` | 43.9 MB | B 臂（SimCLR 域内骨干 + 双头，自包含） |
+| `model_flow_simclr.pt` | 43.4 MB | Flow 臂（光流域 SimCLR + bigru） |
+| `model_temporal.pt` / `model_temporal_pool.pt` | 0.7 / 0.4 MB | B 臂 ImageNet 口径回退权重 |
+| `model_flow_t.pt` | 0.7 MB | Flow 臂 ImageNet 口径回退权重 |
+| `model_vm_lgbm.txt` | 0.7 MB | VM 臂（VideoMAE 768 维 → LGBM） |
+| `model_temporal_meta.json` | 6 KB | 集成权重与三带阈值（`ensemble` 段是线上真源） |
+| `deploy_ensemble.json` | 1 KB | 集成标定输出留档 |
+
+> `weights/basketball_ft.pt`（21.5 MB）是球检测权重，同样被线上读取。
+
+### 训练集与留档
+
+| 文件 | 规模 | 口径 |
+|---|---|---|
+| `dataset_v1.json` | 4131 事件 / 83 场 / 正 1409 负 2722 | 2026.09.26 由 `build_dataset.py` 从标注池重建 |
+| `features.jsonl` | 4131 行（7.3 MB） | A 臂 56 维特征，与 `dataset_v1.json` 的 `event_id` 对齐 |
+| `oof_directions.jsonl` | 831 行 | 四臂旧折外预测（831 事件池） |
+| `oof_temporal_simclr.jsonl` / `oof_flow_simclr.jsonl` | 各 4131 行 | 换 SimCLR 骨干后的 B / Flow 折外预测 |
+| `refresh_oof.jsonl` | 4131 行 | 刷新数据集后的四臂同折同事件 OOF（`recalib_ensemble.py --refresh` 的输入） |
+| `oof_temporal.jsonl` / `exp_vm_head/oof_vm_t.jsonl`、`oof_vm_mlp_mean_pool.jsonl` | 各 831 行 | 旧池时序臂与 VM 换头实验的折外预测 |
+| `blind_pool.jsonl` / `blind_bigru.jsonl` | 各 147 行 | 盲测留出场预测 |
+| `compare_ab.json` / `compare_directions.json` / `compare_directions_blind.json` | 2.8 / 5.3 / 6.8 MB | A/B 与四方向统一实验的对比报告 |
+| `oof_ab_compare.jsonl` | 2232 行 | 同上实验的逐事件折外预测 |
+| `fold_assign.json` | 0.9 KB | 比赛日 → 折的稳定映射（复现折划分必需） |
+| `labels.jsonl` | 506 行 | `annotate.py` 的离线标注留档 |
+| `vlm_eval_*.jsonl`（5 份） | 各 100~120 行 | VLM 灰区仲裁评测结果 |
+| `label_suspects.jsonl` / `hoop_recovered2_report.json` | 15 KB / 4.5 KB | 标签体检与 hoop 恢复的一次性报告 |
+
+### 本地可重建（gitignore，占磁盘大头，共约 25 GB）
+
+| 目录 / 文件 | 占用 | 重建方式 |
+|---|---|---|
+| `flow_crops_all.npy` | 11.5 GB | `simclr_pretrain.py` |
+| `frames_b/` | 7.5 GB | `extract_frames_b.py` |
+| `frames_c/` | 1.9 GB | `extract_frames_c.py` |
+| `yolo_crop_data/` + `yolo_crop_data_10v/` | 2.2 GB | `build_yolo_crop_dataset.py` |
+| `runs/` | 0.5 GB | YOLO 训练输出 |
+| `frames_b_feat*/`、`flow_feat_simclr/`、`feat_flow/`、`feat_c_*/`、`vm_feat*/` | 1.2 GB | 各 `extract_*` / `feat_*` 脚本 |
+| `_archive/` | 0.28 GB | 重复副本（`features_v2` 与 `features.jsonl` 字节相同）+ 旧模型快照（`_model_backup_*` / `_model_trained_*`），仅本地 |
+
+## 7. 已知口径缺口（待处理）
+
+`dataset_v1.json`（2026.09.26）落后于当前标注池（86 场 / 4351 条）：
+
+- **池多 264 条**，全部来自 3 场手机录像 `VID_20260825_211134`（82）、`212842`（130）、`215353`（52）——这三场从未纳入训练集
+- **dataset 多 44 条**：重检后时间戳变动或已被删除的旧候选
+- **1 条 `ui_auto` 混入真值**：`2026.08.10-3rd.mp4` @ 648.785（自动 √ 不能当真值，会循环评估）
+
+重建代价：`build_dataset.py` 覆盖后，这 264 条没有 A 臂特征，需重跑 `extract_features.py`（YOLO 密集复检，GPU）与 `refresh_oof.py`，OOF 与集成标定留档随之更新；不动模型权重与线上阈值。
+
