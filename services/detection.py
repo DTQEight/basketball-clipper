@@ -39,6 +39,9 @@ log = logging.getLogger("detection")
 # 预览片段为进球时刻 ±N 秒（demo_nicegui 卡片时间戳显示与此保持同一来源）
 PREVIEW_CLIP_HALF_SEC = 3.0
 
+# 拖拽框选的最小有效边长（像素）：小于它视为手抖误触，不写入标定
+MIN_HOOP_SIDE = 24
+
 
 # ============ 单视频操作 ============
 
@@ -141,13 +144,41 @@ def click_calibrate(x, y):
     return cv2.cvtColor(out, cv2.COLOR_BGR2RGB), status
 
 
+def set_hoop_rect(x1, y1, x2, y2):
+    """拖拽框选落点：以两个对角 (x1,y1)-(x2,y2) 直接设篮筐框。
+
+    语义与 click_calibrate 的两点版本完全一致（同为「篮筐+篮网」的外接矩形），
+    区别只是不经过中间点击点、不产生「已收集 1/2 个点」的半成品状态。
+    过小的框（任一边 < MIN_SIDE）视为误触，不写入标定。
+    """
+    if state.video_state["path"] is None:
+        return None, "请先加载视频"
+    x1, x2 = sorted((int(x1), int(x2)))
+    y1, y2 = sorted((int(y1), int(y2)))
+    if (x2 - x1) < MIN_HOOP_SIDE or (y2 - y1) < MIN_HOOP_SIDE:
+        return None, f"框太小（{x2 - x1}×{y2 - y1}），已忽略；请拖出篮筐加篮网的范围"
+    frame_idx = int(state.video_state["current_frame"] or 0)
+    frame = read_frame(state.video_state["path"], frame_idx,
+                       total=state.video_state["total"], fps=state.video_state["fps"])
+    state.calib["clicks"] = []
+    state.calib["hoop"] = (x1, y1, x2, y2)
+    if frame is not None:
+        state.calib["baseline_frame"] = frame  # read_frame 返回全新数组，无需 copy
+        state.calib["baseline_idx"] = frame_idx
+    status = f"篮筐+篮网已标定: ({x1},{y1}) - ({x2},{y2}) | 基准帧: 第 {frame_idx} 帧"
+    if frame is None:
+        return None, status
+    out = _draw_calib_overlay(frame, state.calib["hoop"], state.calib["clicks"])
+    return cv2.cvtColor(out, cv2.COLOR_BGR2RGB), status
+
+
 def reset_hoop():
     """重置篮筐标定。"""
     state.calib["clicks"] = []
     state.calib["hoop"] = None
     state.calib["baseline_frame"] = None
     state.calib["baseline_idx"] = -1
-    return "已重置，请重新点击 2 个点框住篮筐+篮网"
+    return "已重置，请重新框选篮筐+篮网"
 
 
 # ============ 预览片段生成 ============
@@ -512,6 +543,55 @@ def _build_verify_snapshot(clips):
         # 留档失败绝不能连累检测结果落盘
         log.warning(f"[WARN] AI 分带留档快照构建失败（本次不写该字段）: {e}")
         return None
+
+
+def _restore_scores_from_snapshot(video_path, clips):
+    """从历史 verify_snapshot 里按 ts 补回缺失的 AI 分数（幂等、纯本地）。
+
+    旧版本「补跑 AI 复核」只写了历史快照、没回写片段缓存，重启或重新加载历史后
+    分数整批消失（看起来像复核白跑）。这里按快照里留的原始分 + 当次校准平移
+    复原 score / verify_score，再用 refresh_auto 重算分带，不重跑 GPU。
+    """
+    try:
+        if not clips:
+            return 0
+        missing = [c for c in clips if c.get("score") is None]
+        if not missing:
+            return 0
+        rec = next((r for r in state.load_history() if r.get("video") == video_path), None)
+        snap = (rec or {}).get("verify_snapshot") or {}
+        scores = snap.get("scores") or {}
+        if not scores:
+            return 0
+        try:
+            _shift = float((snap.get("calib") or {}).get("shift") or 0.0)
+        except Exception:
+            _shift = 0.0
+        n = 0
+        for c in missing:
+            k = str(round(float(c.get("ts") or 0), 3))
+            if k in scores:
+                _raw = float(scores[k])
+                c["score"] = _raw
+                c["verify_score"] = _raw + max(0.0, _shift)
+                n += 1
+        if not n:
+            return 0
+        try:
+            goal_verifier.refresh_auto(clips)
+        except Exception:
+            pass
+        try:
+            state.put_clip_cache(
+                state.clip_cache_key(video_path, [float(c.get("ts") or 0) for c in clips]),
+                clips)
+        except Exception:
+            pass
+        log.info(f"[LOAD] 从 verify_snapshot 补回 {n} 个 AI 分数（旧版本未落盘）")
+        return n
+    except Exception as e:
+        log.warning(f"[LOAD] 补回 AI 分数失败: {e}")
+        return 0
 
 
 def _persist_marks(video_path, clips, write_manual=True, points_map=None):
@@ -1796,12 +1876,18 @@ def run_detect(start_frame, end_frame, ball_conf, min_gap_sec,
 
 # ============ AI 复核（独立后台任务，P1-5）============
 
-def run_verify(video_path=None, progress_callback=None, task_token=0):
+def run_verify(video_path=None, progress_callback=None, task_token=0,
+               only_missing=False, only_ts=None, force=False):
     """对本场次已生成的片段跑四臂 AI 复核（可排队 / 可取消的独立任务）。
 
     与检测解耦：检测流程只登记"待复核"并立即收尾落盘，本函数在检测锁释放后
     由后台线程调用。复核只加 clip["auto"] / 分数（不删候选），完成后补写
     历史里的 verify_snapshot 与自动 √ 标签，并记入本场耗时构成。
+
+    only_missing: 只给还没有 score 的片段补分数（审核台「补跑 AI」按钮用）。
+    历史记录若是「直接加载」跳过了补跑，之后想补时不必重算已打过分数的片段。
+    only_ts: 只复核指定时间码的那一个片段（审核台「补本球」按钮用），
+    用于单条片段没分/分数可疑时定点重跑，不动其它片段。
     """
     own = task_token
     if not own:
@@ -1818,10 +1904,24 @@ def run_verify(video_path=None, progress_callback=None, task_token=0):
             sess["verify_state"] = "idle"
             sess["verify_msg"] = "本场没有可复核片段"
             return "本场没有可复核片段", False
-        if not goal_verifier.is_enabled():
+        if not goal_verifier.is_enabled() and not force:
             sess["verify_state"] = "idle"
             sess["verify_msg"] = "AI 识别已关闭"
             return "AI 识别已关闭（跳过复核）", False
+        # 补跑只针对没打过分的片段；已打分的保持原分数，避免重复烧 GPU
+        if only_ts is not None:
+            targets = [c for c in clips
+                       if abs(float(c.get("ts") or 0) - float(only_ts)) < 1e-3]
+            if not targets:
+                sess["verify_state"] = "idle"
+                sess["verify_msg"] = "该片段已不在本场次里"
+                return "该片段已不在本场次里", False
+        else:
+            targets = [c for c in clips if "score" not in c] if only_missing else clips
+        if not targets:
+            sess["verify_state"] = "idle"
+            sess["verify_msg"] = "所有片段都已有 AI 分数"
+            return "本场片段都已有 AI 分数，无需补跑", True
         state.verify_cancel_event.clear()
         sess["verify_state"] = "running"
         sess["verify_msg"] = "复核中..."
@@ -1839,9 +1939,13 @@ def run_verify(video_path=None, progress_callback=None, task_token=0):
 
         _t = time.time()
         n_auto = goal_verifier.mark_auto(
-            clips, video_path, hoop, progress=_prog,
-            cancel_check=state.verify_cancel_event.is_set)
+            targets, video_path, hoop, progress=_prog,
+            cancel_check=state.verify_cancel_event.is_set, force=force)
         _sec = round(time.time() - _t, 1)
+        if len(targets) < len(clips):
+            # 只补部分片段时，校准平移必须按整场分布重算（拿 1 个片段算 p95
+            # 会把平移量拉飞，导致这一球的分带明显偏乐观/偏悲观）
+            n_auto = goal_verifier.refresh_auto(clips)
         sess["timing"]["verify_sec"] = _sec
         if state.verify_cancel_event.is_set():
             sess["verify_state"] = "cancelled"
@@ -1849,7 +1953,24 @@ def run_verify(video_path=None, progress_callback=None, task_token=0):
             log.info(f"[VERIFY] 已取消（耗时 {_sec:.0f}s）")
             return "已取消 AI 复核", False
         sess["verify_state"] = "done"
-        sess["verify_msg"] = f"自动通过 {n_auto}/{len(clips)}（{_sec:.0f}s）"
+        # 用分带分布报结果：mark_auto 的返回值只算「本轮新增自动 √」，已有人工
+        # 标记的片段按人工优先被跳过、不计入，单报这个数会被读成"模型一个都没
+        # 通过"（实测踩过：历史里片段大多带人工标记时恒显示「自动通过 0/41」，
+        # 而实际高带有十几个）
+        _n_hi = sum(1 for c in clips if c.get("auto"))
+        _n_lo = sum(1 for c in clips if c.get("auto_reject"))
+        _n_mid = len(clips) - _n_hi - _n_lo
+        sess["verify_msg"] = (f"复核完成 · 高 {_n_hi} / 中 {_n_mid} / 低 {_n_lo}"
+                              f"（自动 √ {n_auto}，{_sec:.0f}s）")
+        # 分数必须回写片段缓存：否则重启/重新加载历史后只剩 ts/path/idx，
+        # 卡片与审核台上的 AI 分数整批消失（看起来像「复核白跑了」），
+        # history_missing_scores 也会误判为全部缺分数
+        try:
+            state.put_clip_cache(
+                state.clip_cache_key(video_path, [float(c.get("ts") or 0) for c in clips]),
+                clips)
+        except Exception as e:
+            log.warning(f"[VERIFY] 复核分数写片段缓存失败: {e}")
         # 快照与自动 √ 必须在记录存在后补写（检测已先落盘）
         try:
             state.update_history_verify(video_path, _build_verify_snapshot(clips))
@@ -1862,12 +1983,8 @@ def run_verify(video_path=None, progress_callback=None, task_token=0):
                 log.info(f"[VERIFY] 自动 √ 已同步（√ {_k} · × {_r} / {len(clips)}）")
             except Exception as e:
                 log.warning(f"[VERIFY] 自动 √ 同步失败: {e}")
-        if n_auto:
-            log.info(f"[VERIFY] 自动通过 {n_auto}/{len(clips)} 个候选"
-                     f"（阈值 {goal_verifier.auto_threshold():.3f}，耗时 {_sec:.0f}s）")
-        else:
-            log.info(f"[VERIFY] 无自动通过候选（{goal_verifier.unavailable_reason()}，"
-                     f"耗时 {_sec:.0f}s）")
+        log.info(f"[VERIFY] {_describe_bands(clips, n_auto)}"
+                 f"（阈值 {goal_verifier.auto_threshold():.3f}，耗时 {_sec:.0f}s）")
         return sess["verify_msg"], True
     except Exception as e:
         try:
@@ -1878,6 +1995,9 @@ def run_verify(video_path=None, progress_callback=None, task_token=0):
         return f"❌ AI 复核失败: {e}", False
     finally:
         state.clear_live("verify")
+        # 收尾必须清掉取消标记：否则「取消过一次」会让后续所有排队复核
+        # （schedule_verify 在拿锁前就会检查）直接判成已取消
+        state.verify_cancel_event.clear()
         if own:
             state.release_task(own)
 
@@ -1887,6 +2007,10 @@ def schedule_verify(video_path):
     def _worker():
         sess = state.session_for(video_path)
         tok = 0
+        # 新请求意味着上一次的取消标记已过期：run_verify 只在真正开跑后才 clear，
+        # 若上次是排队期被取消（或取消后 worker 提前 return），标记会一直留着，
+        # 这里每一次新复核都会在拿到锁之前就被判「已取消」→ 点了补跑毫无反应。
+        state.verify_cancel_event.clear()
         # 排队等锁：批量检测会整批持锁数十分钟，复核如实排队即可（P1-5 允许排队），
         # 期间可随时取消（verify_cancel_event 与检测取消互不影响）
         while not tok:
@@ -1894,6 +2018,7 @@ def schedule_verify(video_path):
                 sess["verify_state"] = "cancelled"
                 sess["verify_msg"] = "已取消"
                 state.clear_live("verify")
+                state.verify_cancel_event.clear()  # 排队期取消：别把标记漏给下一次复核
                 return
             tok = state.try_acquire_task("verify")
             if not tok:
@@ -2556,6 +2681,8 @@ def _on_load_history_impl(idx_choice, progress_callback, ai_backfill=True):
     # 缓存/新生成都不带 source：按历史 manual_goals 回填，手动卡片才能显示
     # 「手动」徽章并允许 ✕ 撤销
     _mark_manual_sources(state.last_goal_clips, video_path)
+    # 旧版本补跑只写历史快照、没回写片段缓存：这里按快照把分数补回来
+    _restore_scores_from_snapshot(video_path, state.last_goal_clips)
     log.info(f"[LOAD] {os.path.basename(video_path)} | "
              f"cache={'HIT' if cache_hit else 'MISS'} | "
              f"clips={len(state.last_goal_clips)}/{len(all_goals)}")
@@ -3045,7 +3172,7 @@ def _on_batch_load_video_impl(selected, progress_callback):
     else:
         # 未检测过：函数入口已统一清空 state，这里只写状态文本，无需再清
         status = (f"已加载: {os.path.basename(video_path)}\n"
-                  f"{'已标定' if video_path in state.batch_calibs else '未标定，请点击画面 2 个点框住篮筐+篮网'}")
+                  f"{'已标定' if video_path in state.batch_calibs else '未标定，请拖拽框选篮筐+篮网'}")
     return preview, info_str, status
 
 

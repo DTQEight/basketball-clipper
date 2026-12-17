@@ -20,7 +20,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import queue
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -45,6 +47,14 @@ BALL_CONF = 0.3
 IMGSZ = 960
 WIN_PRE = 1.5   # 事件前窗口（秒）
 WIN_POST = 1.5  # 事件后窗口（秒）
+
+# 逐帧 YOLO 的批大小。实测（1080p@960，GTX 1650）：b=1 25.9ms/帧、b=8 24.2、
+# b=16 21.6 —— 单帧推理本身就是 GPU 瓶颈，凑批只摊薄一点 letterbox/调度开销，
+# 一整场（41 球）A 臂总耗时在 b=1/b=16 之间没有可复现差异（2.72s vs 2.92s/球）。
+# 批推理还会引入 1e-4 量级的 CUDA 数值差（同权重不同 tiling），有一球合成分
+# 因此从 0.626 跳到 0.457 —— 与已落盘历史分数不可比。故保持 1（逐帧口径），
+# 提速全部交给「解码线程 + 推理线程」流水线。
+YOLO_BATCH = 1
 
 # ③④ 用的缩小倍数。注意与 A 臂网区能量的 scale=4 **不同**：
 # 那是 frame[::4].mean(axis=2)，这是 cv2 灰度 scale=2，两者各自独立、都不要改，
@@ -290,49 +300,97 @@ def extract(model, ball_classes, device, events, log_every=20, on_row=None,
                 detections = []
                 grays = []  # 缩小灰度帧（网区能量用）
                 net_s, rim_s = [], []   # ③④：逐帧 网区/筐框 的帧差 + Farneback 光流
-                prev_g2, rects = None, None
                 scale = 4
-                for fidx, frame in reader.iter_frames(start=f0, end=f1):
-                    # YOLO 逐帧（特征提取不复用/不跳帧，要最准序列）
+                # 待推理帧缓冲：凑满 YOLO_BATCH 帧一次 predict（批推理）。
+                # to_ndarray 每帧返回独立数组，可以安全持有；帧顺序 = fidx 升序，
+                # 所以 detections 的先后顺序与旧逐帧实现完全一致。
+                pending = []
+
+                def _flush_yolo():
+                    if not pending:
+                        return
                     try:
-                        res = model.predict(frame, conf=BALL_CONF, imgsz=IMGSZ,
-                                            classes=ball_classes,
-                                            device=device, verbose=False)[0]
+                        results = model.predict(
+                            [fr for _f, fr in pending], conf=BALL_CONF,
+                            imgsz=IMGSZ, classes=ball_classes,
+                            device=device, verbose=False)
                     except Exception as e:
                         errors.append((ev["event_id"], f"yolo: {e}"))
-                        res = None
-                    if res is not None and res.boxes is not None and len(res.boxes) > 0:
+                        results = [None] * len(pending)
+                    for (pfidx, _pfr), res in zip(pending, results):
+                        if res is None or res.boxes is None or len(res.boxes) == 0:
+                            continue
                         xyxy = res.boxes.xyxy.cpu().numpy()
                         confs = res.boxes.conf.cpu().numpy()
                         b = int(np.argmax(confs))
                         x1, y1, x2, y2 = xyxy[b]
-                        detections.append(((fidx - f0) / fps,
+                        detections.append(((pfidx - f0) / fps,
                                            (x1 + x2) / 2, (y1 + y2) / 2,
                                            x1, y1, x2, y2, confs[b]))
-                    # 缩小灰度
-                    small = frame[::scale, ::scale]
-                    g = small.mean(axis=2)
-                    grays.append(g)
+                    pending.clear()
 
-                    # ③④：scale-2 灰度上取 网区/筐框 两个 ROI 的逐帧信号。
-                    # 与 A 臂网区能量（scale-4 mean(axis=2)）是两套独立口径，别合并。
-                    g2 = cv2.cvtColor(frame[::SCALE_TN, ::SCALE_TN], cv2.COLOR_BGR2GRAY)
-                    if rects is None:      # 帧尺寸固定，首帧算一次
-                        rects = roi_rects(hoop, g2.shape[1] * SCALE_TN,
-                                          g2.shape[0] * SCALE_TN, SCALE_TN)
-                    (nx1, ny1, nx2, ny2), (rx1, ry1, rx2, ry2) = rects
-                    if prev_g2 is None or nx2 <= nx1 or ny2 <= ny1:
-                        net_s.append([0.0, 0.0])
-                        rim_s.append([0.0, 0.0])
-                    else:
-                        cn, pn = g2[ny1:ny2, nx1:nx2], prev_g2[ny1:ny2, nx1:nx2]
-                        net_s.append([roi_diff(pn, cn), farneback_mag(pn, cn)])
-                        if rx2 > rx1 and ry2 > ry1:
-                            cr, pr = g2[ry1:ry2, rx1:rx2], prev_g2[ry1:ry2, rx1:rx2]
-                            rim_s.append([roi_diff(pr, cr), farneback_mag(pr, cr)])
-                        else:
-                            rim_s.append([0.0, 0.0])
-                    prev_g2 = g2
+                # 解码与推理流水线：解码线程顺序解本窗口帧、顺手算逐帧 numpy 特征
+                # （灰度/ROI 帧差/光流），主线程只负责攒批喂 YOLO。
+                # 旧实现「解一帧 → 推理一帧 → 再解下一帧」全串行，实测 1080p 单线程
+                # 解码 15.3ms/帧 + 逐帧 numpy 5.5ms 全压在关键路径上；拆成两条线程后，
+                # 解码/特征（CPU）与 YOLO（GPU）真正重叠。队列深度 YOLO_BATCH 同时
+                # 兼作背压，限制内存（1080p≈190MB / 4K≈780MB）。
+                frame_q = queue.Queue(maxsize=YOLO_BATCH)
+                dec_errors = []
+
+                def _decode_worker():
+                    prev_g2, rects = None, None   # 窗口内状态，只有本线程读写
+                    try:
+                        for _fidx, _frame in reader.iter_frames(start=f0, end=f1):
+                            if cancel_check and cancel_check():
+                                break
+                            # 缩小灰度（网区能量口径：frame[::4].mean(axis=2)）
+                            grays.append(_frame[::scale, ::scale].mean(axis=2))
+                            # ③④：scale-2 灰度上取 网区/筐框 两个 ROI 的逐帧信号。
+                            # 与 A 臂网区能量是两套独立口径，别合并。
+                            g2 = cv2.cvtColor(_frame[::SCALE_TN, ::SCALE_TN],
+                                              cv2.COLOR_BGR2GRAY)
+                            if rects is None:      # 帧尺寸固定，首帧算一次
+                                rects = roi_rects(hoop, g2.shape[1] * SCALE_TN,
+                                                  g2.shape[0] * SCALE_TN, SCALE_TN)
+                            (nx1, ny1, nx2, ny2), (rx1, ry1, rx2, ry2) = rects
+                            if prev_g2 is None or nx2 <= nx1 or ny2 <= ny1:
+                                net_s.append([0.0, 0.0])
+                                rim_s.append([0.0, 0.0])
+                            else:
+                                cn, pn = g2[ny1:ny2, nx1:nx2], prev_g2[ny1:ny2, nx1:nx2]
+                                net_s.append([roi_diff(pn, cn), farneback_mag(pn, cn)])
+                                if rx2 > rx1 and ry2 > ry1:
+                                    cr, pr = (g2[ry1:ry2, rx1:rx2],
+                                              prev_g2[ry1:ry2, rx1:rx2])
+                                    rim_s.append([roi_diff(pr, cr), farneback_mag(pr, cr)])
+                                else:
+                                    rim_s.append([0.0, 0.0])
+                            prev_g2 = g2
+                            frame_q.put((_fidx, _frame))
+                    except Exception as e:  # 解码异常交回主线程记入 errors
+                        dec_errors.append(e)
+                    finally:
+                        frame_q.put(None)
+
+                dec_th = threading.Thread(target=_decode_worker, daemon=True)
+                dec_th.start()
+                while True:
+                    item = frame_q.get()
+                    if item is None:
+                        break
+                    # YOLO 累积成批（特征提取不复用/不跳帧，要最准序列）
+                    pending.append(item)
+                    if len(pending) >= YOLO_BATCH:
+                        _flush_yolo()
+                dec_th.join()
+                _flush_yolo()   # 收尾：窗口末尾不足一批的帧也要推理
+                if dec_errors:
+                    errors.append((ev["event_id"], f"decode: {dec_errors[0]}"))
+                # 取消：解码线程在帧粒度检查，命中后主循环自然结束；此时不再继续
+                # 下一个事件（旧实现在事件粒度返回，语义一致）
+                if cancel_check and cancel_check():
+                    return out, errors
                 # 解码产出 0 帧的守卫（N14）：video_io.iter_frames 遇到容器层
                 # demux 失败是**静默 return**，此时 grays 为空，下面的 grays[0]
                 # 会 IndexError 打崩整个特征提取主流程（其余事件一起丢）

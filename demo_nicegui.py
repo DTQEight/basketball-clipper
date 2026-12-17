@@ -2,7 +2,7 @@
 
 功能：
   1. 输入视频文件路径 → 加载
-  2. 滑动到含篮筐的帧，点击画面 2 个点框住篮筐 + 篮网（标定）
+  2. 滑动到含篮筐的帧，点「框选篮筐」后在画面上拖出篮筐 + 篮网的范围（标定）
   3. 设置起止帧、置信度、最小进球间隔
   4. 点击「开始检测」→ diff + YOLO 双确认检测进球
   5. 每个进球生成独立预览片段，人工确认保留/删除
@@ -37,6 +37,7 @@ ROOT = _get_bundle_root()
 sys.path.insert(0, str(ROOT))
 
 import numpy as np
+from fastapi import Request
 from nicegui import ui, app
 
 from services import state, detection, video_utils, goal_verifier, thumbnails
@@ -60,6 +61,23 @@ _CANCEL_REQ = {"detect": False, "batch": False}
 # 各标签页各持一把锁，多标签可同时导出；进程级 NVENC 信号量虽会兜底排队不失败，
 # 但并发导出会挤占预览片段/集锦的编码配额（驱动只允许 2 路会话），排队时间明显变长。
 _EXPORT_CLIP_BUSY = {"on": False}
+
+# 标定拖拽落点：前端算好图像坐标后 POST 上来，页面定时器取走成框。
+# 走 HTTP 而不是 interactive_image 的 on_mouse，是因为后者的坐标来自事件
+# offsetX，在缩放/letterbox 场景下不保证等于原图坐标；前端用 naturalWidth
+# 换算更可靠，也顺手把「拖动中的虚线框」留在纯前端（不刷帧、不卡）。
+_CALIB_RECT = {"rect": None}
+
+
+@app.post('/api/calib_rect')
+async def _api_calib_rect(request: Request):
+    try:
+        data = await request.json()
+        _CALIB_RECT["rect"] = (int(data["x1"]), int(data["y1"]),
+                               int(data["x2"]), int(data["y2"]))
+    except Exception:
+        return {"ok": False}
+    return {"ok": True}
 
 # 启动时从磁盘恢复片段缓存
 state.init_clip_cache()
@@ -161,6 +179,82 @@ def main_page():
               warning='#a9782f', dark='#232523', dark_page='#f5f3ee')
     # 主题 / 布局 / 响应式样式统一在 ui/theme.py（P0-1 拆分 + P1-7 本地字体）
     ui.add_head_html(theme.HEAD_HTML)
+    # 标定拖拽的橡皮筋矩形：纯前端绘制（只有松手后的成框走服务端），
+    # 否则每次 mousemove 都要读帧+编码回传，手感会碎成幻灯片。
+    ui.add_body_html('''
+<script>
+(function () {
+  if (window.__bballCalibBand) return;
+  window.__bballCalibBand = true;
+  var band = null, start = null;
+  function imgAt(target) {
+    var host = target && target.closest ? target.closest('.video-preview') : null;
+    if (!host) return null;
+    return host.tagName === 'IMG' ? host : host.querySelector('img');
+  }
+  function inCalib() { return !!document.querySelector('.app-shell.calib-mode'); }
+  function clear() {
+    if (band) { band.remove(); band = null; }
+    start = null;
+  }
+  document.addEventListener('pointerdown', function (ev) {
+    if (ev.button !== 0 || !inCalib()) return;
+    var img = imgAt(ev.target);
+    if (!img) return;
+    var r = img.getBoundingClientRect();
+    if (!r.width || !r.height) return;
+    start = {x: ev.clientX, y: ev.clientY};
+    band = document.createElement('div');
+    band.style.cssText = 'position:fixed;border:2px dashed #e56b36;' +
+      'background:rgba(229,107,54,0.12);border-radius:2px;pointer-events:none;' +
+      'z-index:2147483000;display:none';
+    document.body.appendChild(band);
+    ev.preventDefault();
+  }, true);
+  document.addEventListener('pointermove', function (ev) {
+    if (!band || !start) return;
+    var x1 = Math.min(ev.clientX, start.x), y1 = Math.min(ev.clientY, start.y);
+    var x2 = Math.max(ev.clientX, start.x), y2 = Math.max(ev.clientY, start.y);
+    band.style.display = 'block';
+    band.style.left = x1 + 'px';
+    band.style.top = y1 + 'px';
+    band.style.width = (x2 - x1) + 'px';
+    band.style.height = (y2 - y1) + 'px';
+  }, true);
+  function toImage(img, cx, cy) {
+    var r = img.getBoundingClientRect();
+    var nw = img.naturalWidth || r.width, nh = img.naturalHeight || r.height;
+    // object-fit: contain —— 先还原真实内容区，避免留白被算进缩放比
+    var boxAspect = r.width / r.height, imgAspect = nw / nh, cw, ch;
+    if (imgAspect > boxAspect) { cw = r.width; ch = r.width / imgAspect; }
+    else { ch = r.height; cw = r.height * imgAspect; }
+    var ox = r.left + (r.width - cw) / 2, oy = r.top + (r.height - ch) / 2;
+    return {
+      x: Math.max(0, Math.min(nw, Math.round((cx - ox) / cw * nw))),
+      y: Math.max(0, Math.min(nh, Math.round((cy - oy) / ch * nh)))
+    };
+  }
+  document.addEventListener('pointerup', function (ev) {
+    if (!band || !start) { clear(); return; }
+    var img = imgAt(ev.target) || document.querySelector('.video-preview img');
+    var dx = Math.abs(ev.clientX - start.x), dy = Math.abs(ev.clientY - start.y);
+    var sx = start.x, sy = start.y;
+    clear();
+    if (!img || dx < 6 || dy < 6) return;   // 单击 / 手抖：不提交
+    var a = toImage(img, sx, sy), b = toImage(img, ev.clientX, ev.clientY);
+    fetch('/api/calib_rect', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        x1: Math.min(a.x, b.x), y1: Math.min(a.y, b.y),
+        x2: Math.max(a.x, b.x), y2: Math.max(a.y, b.y)
+      })
+    }).catch(function () {});
+  }, true);
+  window.addEventListener('blur', clear);
+})();
+</script>
+''')
 
     def _tab_style(active):
         if active:
@@ -190,6 +284,9 @@ def main_page():
     _review_save = {"busy": False, "text": "更改自动保存", "error": False}
     # AI 复核（独立后台任务）的按钮显隐状态
     _verify_ui = {"running": False}
+    # 标定模式（拖拽框选）：只有显式进入后才接受画面上的鼠标拖拽，
+    # 平时点画面不会误加标定点；拖出有效矩形即自动完成并退出。
+    _calib_mode = {"on": False, "drag": None, "dock": None}
 
     with ui.column().classes('app-shell workspace-empty w-full p-0 gap-0') as app_shell:
         # ====== YOLO 自检横幅（失败时醒目提示 + 确认重启） ======
@@ -330,21 +427,24 @@ def main_page():
             # ---------- 中：播放器 ----------
             with ui.column().classes('app-pane center review-focus is-empty') as review_focus:
                 with ui.row().classes('tab-bar w-full'):
-                    _tab_preview = ui.button('原始预览', on_click=lambda: _show_right_pane('preview')).props(
-                        'flat dense no-caps').style(_tab_style(True))
-                    _tab_result = ui.button('结果片段', on_click=lambda: _show_right_pane('result')).props(
-                        'flat dense no-caps').style(_tab_style(False))
                     def _on_tab_hl():
                         # 切回集锦时恢复播放（切走时被 pause，回来若只切可见性就停在原地）
                         _show_right_pane('highlights')
                         highlights_video_el.run_method('play')
                     _tab_hl = ui.button('集锦', on_click=_on_tab_hl).props(
                         'flat dense no-caps').style(_tab_style(False)).classes(add='hidden')
-                    _tabs.update({'preview': _tab_preview, 'result': _tab_result, 'highlights': _tab_hl})
+                    _tabs.update({'highlights': _tab_hl})
                     cur_tc_label = ui.label('—').classes('text-[11.5px] font-mono').style(
                         'color: var(--text-secondary)')
                 with ui.column().classes('video-stage w-full flex-1 items-center justify-center gap-0').style(
                         'min-height: 0; padding: 14px 18px; overflow: hidden;'):
+                    # 标定入口：只在「已加载视频且还没标定」时出现（误触防护第一层）
+                    with ui.row().classes('calib-dock items-center gap-2') as calib_dock:
+                        calib_toggle = ui.button(
+                            '框选篮筐', icon='crop_free',
+                            on_click=lambda: _toggle_calib()).props('flat dense no-caps')
+                        calib_dock_hint = ui.label('').classes('calib-dock-hint')
+                    calib_dock.set_visibility(False)
                     with ui.column().classes('workspace-intro items-center') as workspace_intro:
                         with ui.column().classes('welcome-layout gap-0'):
                             with ui.row().classes('welcome-hero items-center no-wrap'):
@@ -409,7 +509,7 @@ def main_page():
                                             ui.label(title).classes('step-title')
                                             ui.label(detail).classes('step-copy')
                     preview_image = ui.interactive_image(
-                        source='data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7'
+                        source='data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7',
                     ).classes('video-preview w-full rounded-xl bg-black').style(
                         'aspect-ratio: 16/9; object-fit: contain; '
                         'max-width: calc(52vh * 16 / 9); margin: 0 auto')
@@ -471,14 +571,32 @@ def main_page():
                     footer_cancel_btn = ui.button('取消', on_click=lambda: _footer_cancel()).props(
                         'flat dense no-caps').classes('review-cancel').style(
                         'color: var(--text-secondary);')
-                    save_label = ui.label('更改自动保存').classes('review-save')
-                    review_evidence = ui.button('AI 详情', icon='analytics', on_click=lambda: _open_evidence()).props(
-                        'flat dense no-caps').classes('text-xs')
                 with ui.row().classes('review-body w-full') as inspector_body:
-                    with ui.column().classes('review-summary gap-1'):
-                        review_position = ui.label('还没有选中片段').classes('workspace-eyebrow')
-                        review_time = ui.label('—').classes('review-time font-mono')
-                        review_verdict = ui.label('从右侧队列开始审核').classes('review-verdict')
+                    with ui.row().classes('review-summary w-full items-center gap-3'):
+                        with ui.column().classes('review-summary-info gap-1'):
+                            review_position = ui.label('还没有选中片段').classes('workspace-eyebrow')
+                            with ui.row().classes('items-center gap-2 no-wrap'):
+                                review_time = ui.label('—').classes('review-time font-mono')
+                                # AI 集成分：有分数时显示在时间码右侧
+                                review_ai_score = ui.label('').classes('review-ai-score hidden')
+                            review_verdict = ui.label('从右侧队列开始审核').classes('review-verdict')
+                            save_label = ui.label('更改自动保存').classes('review-save')
+                        # 2×2 宫格：视图切换 + 补跑 AI + AI 详情（不挤在标题行里）
+                        with ui.element('div').classes('review-quick-grid'):
+                            _tab_preview = ui.button('原始预览', on_click=lambda: _show_right_pane('preview')).props(
+                                'flat dense no-caps').style(_tab_style(True))
+                            _tab_result = ui.button('结果片段', on_click=lambda: _show_right_pane('result')).props(
+                                'flat dense no-caps').style(_tab_style(False))
+                            _tabs.update({'preview': _tab_preview, 'result': _tab_result})
+                            # 单球补跑：只给当前预览的这一球重跑复核（不动其它片段）
+                            ai_backfill_btn = ui.button(
+                                '补本球', icon='bolt',
+                                on_click=lambda: _on_backfill_verify(only_current=True)).props(
+                                'flat dense no-caps').classes('review-ai-backfill').tooltip(
+                                '只给当前片段补跑 AI 复核；整场补跑在「AI 详情」里')
+                            review_evidence = ui.button(
+                                'AI 详情', icon='analytics',
+                                on_click=lambda: _open_evidence()).props('flat dense no-caps')
                     with ui.column().classes('review-fields gap-2'):
                         with ui.row().classes('items-center gap-2 w-full'):
                             ui.label('本球得分').classes('review-field-label')
@@ -523,7 +641,7 @@ def main_page():
                                 'unelevated no-caps').classes('review-reject')
                         review_next_pending = ui.button('下一条待审 →', on_click=lambda: _focus_next_pending()).props(
                             'flat dense no-caps').classes('text-[11px] shrink-0').style(
-                            'color: var(--accent); border: 1px solid rgba(34,211,238,.35);')
+                            'color: var(--accent); border: 1px solid #ecb79a;')
                     with ui.row().classes('review-export w-full items-center gap-2 hidden') as export_row:
                         ui.label('集锦').classes('review-field-label')
                         hl_person_select = ui.select(
@@ -531,10 +649,10 @@ def main_page():
                             'export-person text-[11px]').style('max-width: 118px;')
                         ui.button('导出集锦', on_click=lambda: _on_highlights()).props(
                             'flat dense no-caps').classes('export-action text-[11px] font-bold').style(
-                            'background: var(--accent); color: var(--bg-canvas);')
+                            'background: var(--accent); color: #fff;')
                         ui.button('整场集锦', on_click=lambda: _on_fullgame_highlights()).props(
                             'flat dense no-caps').classes('text-[11px]').style(
-                            'color: var(--accent); border: 1px solid rgba(34, 211, 238, 0.5);').tooltip(
+                            'color: var(--accent); border: 1px solid #ecb79a;').tooltip(
                             '合并文件夹内全部视频（四节）导出：按当前人物筛选，输出 '
                             '{文件夹名}-{人物}-highlights.mp4')
                         ui.button('打开输出目录', on_click=lambda: _open_output_dir()).props(
@@ -608,14 +726,20 @@ def main_page():
                             return  # timer 的同步写入，不是用户操作
                         goal_verifier.set_enabled(bool(e.value))
                         if e.value:
-                            _set_status('AI 识别已开启：候选将自动分诊（√ / 待确认 / ×）', 'ok')
+                            _set_status('AI 识别已开启：检测时自动跑四臂复核', 'ok')
                         else:
-                            _set_status('AI 识别已关闭：只做规则检测，候选全部需人工判定', 'info')
+                            _set_status('AI 识别已关闭：检测时不再自动复核；已有分数照常显示，仍可手动补跑', 'info')
                         # 徽标与分诊计数随开关即时变化（整列表重建交给下一帧）
                         _refresh_result_cards_soon()
                     ai_verify_switch.on_value_change(_on_ai_toggle)
                     ui.label('关闭后不跑四臂打分，检测更快；已有分数与历史标签保留，重开即时恢复').classes(
                         'cfg-hint')
+                    # 整场补跑入口（审核台那个按钮只补当前这一球）
+                    _all_backfill_btn = ui.button(
+                        '全部补跑 AI', icon='auto_awesome',
+                        on_click=lambda: _on_backfill_verify(False)).props(
+                        'flat dense no-caps').classes('cfg-hint').style('align-self: flex-start;')
+                    ui.label('给本场还没有 AI 分数的片段整场补跑（已打分的不重算）').classes('cfg-hint')
 
                 with ui.expansion('高级（重新检测后生效）', value=False).classes('w-full').props('dense') as exp_advanced:
                     with ui.column().classes('w-full gap-1'):
@@ -1077,7 +1201,7 @@ def main_page():
             # 加载失败也必须刷新卡片（state 已在 load_video 里清空，UI 要同步显示空列表）
             _refresh_result_cards()
         info_text.set_text(info)
-        calib_status.set_text('拖动滑块选择帧，点击画面 2 个点框住篮筐+篮网' if frame is not None else info)
+        calib_status.set_text('拖动滑块选择帧，点「框选篮筐」后拖出篮筐+篮网的范围' if frame is not None else info)
         # 更新断点续识别提示
         if frame is not None and state.video_state["path"]:
             _cp = state.load_checkpoint(state.video_state["path"])
@@ -1377,53 +1501,6 @@ def main_page():
             # 这里只是收尾 UI；吞掉异常避免日志里留下误导性的假堆栈
             pass
 
-    async def _on_image_click(e):
-        """点击预览图标定篮筐。
-
-        使用 ui.interactive_image 的 on_mouse 事件，e.image_x/e.image_y
-        已由前端按 显示尺寸/原始尺寸 比例换算为原始帧坐标。
-        read_frame（开容器+seek+解码）走 io_bound：大视频上同步执行
-        会冻结 UI 0.5~2 秒，批量标定 2N 次点击体验极差。
-        """
-        if state.current_task() is not None:
-            # 进程级锁（含另一页面连接启动的批量任务）运行中禁止标定：
-            # 否则批量线程会清掉用户的 clicks / 覆盖 hoop
-            calib_status.set_text('任务进行中，暂不能标定')
-            return
-        try:
-            x = int(round(e.image_x))
-            y = int(round(e.image_y))
-            nat_w = int(state.video_state.get('width', 0) or 0)
-            nat_h = int(state.video_state.get('height', 0) or 0)
-            if nat_w > 0:
-                x = max(0, min(x, nat_w - 1))
-            if nat_h > 0:
-                y = max(0, min(y, nat_h - 1))
-            # 点击时锁定的源与帧号：click_calibrate 内部读 video_state 的 path/帧号
-            # 并把点写进 state.calib["clicks"]，而上面的 busy 检查到真正写入之间
-            # 不持锁（run.io_bound 排队期间别的标签页可能换视频）→ 两点会落到
-            # 另一个视频的标定上。二次校验放在 worker 线程里做最后一次比对，
-            # 不一致就整个放弃，绝不写入 calib。
-            _src = state.video_state.get("path")
-            _frame = int(state.video_state.get("current_frame") or 0)
-            from nicegui import run
-
-            def _guarded_click():
-                if (state.video_state.get("path") != _src
-                        or int(state.video_state.get("current_frame") or 0) != _frame):
-                    return None, "视频/帧已切换，本次点击未生效，请重新点击标定"
-                return detection.click_calibrate(x, y)
-
-            frame, status = await run.io_bound(_guarded_click)
-            if frame is not None and state.video_state.get("path") == _src:
-                b64 = video_utils.frame_to_base64(frame)
-                preview_image.set_source(b64)
-            calib_status.set_text(status)
-        except Exception as ex:
-            calib_status.set_text(f'点击解析失败: {ex}')
-
-    # 注册鼠标事件（interactive_image 默认监听 click，on_mouse 回调直接返回换算后的坐标）
-    preview_image.on_mouse(_on_image_click)
 
     # 下拉框选择视频后立即加载（无需再点「加载」按钮），直接用事件携带的新值
     async def _on_batch_select_change(e):
@@ -1438,6 +1515,101 @@ def main_page():
                 _batch_sel_sync["on"] = False
         await _on_batch_load_video(e.value)
     batch_select.on_value_change(_on_batch_select_change)
+
+    def _sync_calib_dock():
+        """标定入口：只要加载了视频就一直可点（已标定时显示「重新框选」）。
+
+        早先实现是「标定完就收起入口」，结果想重新调整篮筐框时没有任何门控，
+        只能去设置里「重置」把标定整个清掉——现在改成常驻，重框直接覆盖。
+        """
+        show = bool(state.video_state.get('path'))
+        if _calib_mode["dock"] != show:
+            _calib_mode["dock"] = show
+            calib_dock.set_visibility(show)
+        if not show and _calib_mode["on"]:
+            _set_calib_mode(False)
+        elif show and not _calib_mode["on"]:
+            _calib_toggle_label()
+
+    def _calib_toggle_label():
+        """按钮文案跟随是否已标定：未标定=框选篮筐，已标定=重新框选。"""
+        calib_toggle.set_text('重新框选' if state.calib.get('hoop') else '框选篮筐')
+
+    def _set_calib_mode(on):
+        """进入/退出标定模式：只加一个 class，拖拽逻辑全在前端 JS + 一次性事件里。"""
+        on = bool(on)
+        if _calib_mode["on"] == on:
+            return
+        _calib_mode["on"] = on
+        if on:
+            app_shell.classes(add='calib-mode')
+            calib_toggle.set_text('退出标定')
+            calib_toggle.props('icon=close')
+            calib_dock_hint.set_text('在画面上按住左键拖出「篮筐+篮网」的范围，松开即生效')
+        else:
+            app_shell.classes(remove='calib-mode')
+            calib_toggle.props('icon=crop_free')
+            _calib_toggle_label()
+            calib_dock_hint.set_text('')
+
+    def _toggle_calib():
+        # 只有检测/批量切片会写 calib，必须挡；AI 复核/集锦不碰标定，不该连带挡住
+        if state.current_task() in ('detect', 'batch'):
+            calib_status.set_text('识别/切片进行中，暂不能标定')
+            return
+        if not state.video_state.get('path'):
+            calib_status.set_text('请先加载视频')
+            return
+        if _calib_mode["on"]:
+            _set_calib_mode(False)
+            calib_status.set_text('已退出标定模式')
+        else:
+            _set_calib_mode(True)
+            calib_status.set_text('标定模式：拖出篮筐+篮网的范围（单击不会生效）')
+
+    async def _commit_hoop(x1, y1, x2, y2):
+        """把拖出的矩形写进标定（带源/帧二次校验，避免换了视频还写旧帧）。"""
+        if state.current_task() in ('detect', 'batch'):
+            calib_status.set_text('识别/切片进行中，暂不能标定')
+            return
+        nat_w = int(state.video_state.get('width', 0) or 0)
+        nat_h = int(state.video_state.get('height', 0) or 0)
+        if nat_w > 0:
+            x1, x2 = max(0, min(x1, nat_w - 1)), max(0, min(x2, nat_w - 1))
+        if nat_h > 0:
+            y1, y2 = max(0, min(y1, nat_h - 1)), max(0, min(y2, nat_h - 1))
+        _src = state.video_state.get("path")
+        _frame = int(state.video_state.get("current_frame") or 0)
+
+        def _apply():
+            if (state.video_state.get("path") != _src
+                    or int(state.video_state.get("current_frame") or 0) != _frame):
+                return None, "视频/帧已切换，本次框选未生效，请重新拖拽"
+            return detection.set_hoop_rect(x1, y1, x2, y2)
+
+        from nicegui import run
+        frame, status = await run.io_bound(_apply)
+        calib_status.set_text(status)
+        if frame is not None and state.video_state.get("path") == _src:
+            preview_image.set_source(video_utils.frame_to_base64(frame))
+        if state.calib.get('hoop'):
+            _set_calib_mode(False)   # 标定完成 → 自动退出，避免继续误拖
+            _sync_calib_dock()
+
+
+    async def _poll_calib_rect():
+        # 前端拖拽松手后 POST 到 /api/calib_rect；这里取走并成框
+        rect = _CALIB_RECT.get('rect')
+        if not rect:
+            return
+        _CALIB_RECT['rect'] = None
+        if not _calib_mode["on"]:
+            return
+        await _commit_hoop(*rect)
+
+    # 「重置」按钮 / 加载新视频后，入口显隐要跟着变
+    ui.timer(0.8, _sync_calib_dock)
+    ui.timer(0.35, _poll_calib_rect)
 
     async def _on_reset():
         # 清标定本身是同步的，且紧跟在 busy 检查之后（中间无 await），
@@ -1766,9 +1938,7 @@ def main_page():
         return state.last_goal_clips
 
     def _eff_mark(c):
-        """屏幕上呈现的标记：AI 识别关闭时，模型的 auto 标记一律按「未判定」显示。"""
-        if not goal_verifier.is_enabled() and c.get("mark_source") == "auto":
-            return None
+        """屏幕上呈现的标记（AI 的 auto 标记照常显示：开关只管检测时跑不跑）。"""
         return c.get("mark")
 
     def _mark_btn_style(on, kind):
@@ -2061,14 +2231,13 @@ def main_page():
             return False
         if _mode == 'uncertain':
             # 只留「模型看过但拿不准、人工也还没判」的片段：三类分诊里唯一需要人看的带
-            if _mark or not (goal_verifier.is_enabled()
-                             and goal_verifier.triage(clip) == 'uncertain'):
+            if _mark or goal_verifier.triage(clip) != 'uncertain':
                 return False
         if _mode == 'rejected' and _mark != 'reject':
             return False
         if _mode == 'kept' and _mark != 'keep':
             return False
-        if _mode == 'ai-ok' and not (goal_verifier.is_enabled() and clip.get("auto")):
+        if _mode == 'ai-ok' and not clip.get("auto"):
             return False
         _q = _list_filter.get("q") or ''
         if _q:
@@ -2104,14 +2273,17 @@ def main_page():
         _refresh_result_cards_soon()
 
     def _ai_badge_info(clip):
-        """AI 徽章：返回 (text, style, tooltip) 或 None（关闭/无分数时不显示）。"""
+        """AI 徽章：返回 (text, style, tooltip) 或 None（无分数时不显示）。
+
+        注意不判 `is_enabled()`：那个开关只决定「检测时要不要多跑一步复核」，
+        已经算出来的分数属于既成事实，关掉开关也必须照常显示（否则历史场次的
+        分数会整批消失，看起来像数据丢了）。
+        """
         if clip.get("source") == "manual":
             return ('手动',
                     'color: #a8c6ff; border: 1px solid rgba(79, 140, 255, 0.45); '
                     'background: rgba(79, 140, 255, 0.14)',
                     '人工插入的进球（检测漏检补录）')
-        if not goal_verifier.is_enabled():
-            return None
         _score = clip.get("verify_score")
         if _score is None:
             _score = clip.get("score")
@@ -2320,7 +2492,9 @@ def main_page():
             except Exception:
                 pass
             review_verdict.set_text('从右侧队列选择片段')
+            review_verdict.classes(remove='verdict-keep verdict-reject verdict-ai')
             review_person.set_text('选择人物')
+            review_ai_score.classes(add='hidden')
             for button in score_buttons.values():
                 button.classes(add='score-idle', remove='score-selected')
             return
@@ -2329,6 +2503,19 @@ def main_page():
         review_position.set_text(f'片段 {idx + 1:02d} / {len(clips):02d}')
         _tc = _fmt_ts(clip.get('ts'))
         review_time.set_text(_tc)
+        # AI 集成分显示在时间码右侧（复核跑完 / 补跑后立刻可见）
+        try:
+            _badge = _ai_badge_info(clip)
+            if _badge:
+                review_ai_score.set_text(_badge[0])
+                review_ai_score.style(_badge[1] + '; font-size: 10px; padding: 1px 6px;'
+                                      ' border-radius: 5px; flex: 0 0 auto;')
+                review_ai_score.classes(remove='hidden')
+                review_ai_score.tooltip(_badge[2])
+            else:
+                review_ai_score.classes(add='hidden')
+        except Exception:
+            pass
         try:
             insp_tc_label.set_text(_tc)
             cur_tc_label.set_text(_tc)
@@ -2336,14 +2523,19 @@ def main_page():
             pass
         if mark == 'keep':
             verdict = '✓ 已确认进球'
+            review_verdict.classes(remove='verdict-reject verdict-ai', add='verdict-keep')
         elif mark == 'reject':
             verdict = '× 已标记误报'
+            review_verdict.classes(remove='verdict-keep verdict-ai', add='verdict-reject')
         elif clip.get('auto'):
             verdict = 'AI 建议保留 · 等待人工确认'
+            review_verdict.classes(remove='verdict-keep verdict-reject', add='verdict-ai')
         elif clip.get('auto_reject'):
             verdict = 'AI 建议误报 · 等待人工确认'
+            review_verdict.classes(remove='verdict-keep verdict-reject', add='verdict-ai')
         else:
             verdict = '待人工审核'
+            review_verdict.classes(remove='verdict-keep verdict-reject verdict-ai')
         review_verdict.set_text(verdict)
         review_person.set_text(f'👤 {clip.get("person") or "选择人物"}')
         try:
@@ -2385,6 +2577,69 @@ def main_page():
             _set_status('正在取消 AI 复核…', 'info')
             return
         _set_status('当前没有可取消的任务', 'info')
+
+    async def _on_backfill_verify(only_current=False):
+        """补跑 AI 复核。
+
+        only_current=True：只重跑当前预览的这一球（不动其它片段）；
+        False：给本场还没有分数的片段补跑（整场补跑，入口在「AI 详情」里）。
+        """
+        from nicegui import run
+        vp = _cards_video.get('path') or state.video_state.get('path')
+        clips = _cards_clips()
+        if not vp or not clips:
+            _set_status('请先加载场次（有进球片段）后再补跑 AI 复核', 'info')
+            return
+        only_ts = None
+        if only_current:
+            idx = _list_sel.get('idx')
+            if not isinstance(idx, int) or not (0 <= idx < len(clips)):
+                _set_status('先选中一个片段，再补本球分数', 'info')
+                return
+            _cur = clips[idx]
+            _s = _cur.get('verify_score') if _cur.get('verify_score') is not None else _cur.get('score')
+            if _s is not None:
+                _set_status(f'本球已有 AI 分数 {float(_s):.2f}，无需重跑', 'info')
+                return
+            missing = [_cur]
+            only_ts = float(_cur.get('ts') or 0)
+        else:
+            missing = [c for c in clips if 'score' not in c]
+            if not missing:
+                _set_status('本场片段都已有 AI 分数，无需补跑', 'info')
+                return
+        token = _try_acquire('verify')
+        if not token:
+            return
+        _eta_min = max(1, int(round(len(missing) * 6.5 / 60)))
+        # 先把进度槽点亮：A 臂首批回调可能要几十秒，期间「取消」必须能命中。
+        # 模型在进程内常驻（goal_verifier 的分臂缓存在首次复核后不再重载），
+        # 热态单球约 6~8 秒；只有进程刚启动后的第一次要额外等模型加载。
+        try:
+            state.set_live('verify', 0, 'AI 复核：A 臂逐帧提特征（热态约 7 秒，首次含模型加载）…')
+        except Exception:
+            pass
+        if only_current:
+            _set_status('补跑本球 AI 复核（约 10 秒）…', 'busy')
+        else:
+            _set_status(f'补跑 AI 复核：{len(missing)} 个片段缺分数，预计约 {_eta_min} 分钟…', 'busy')
+
+        def _prog(frac, msg):
+            try:
+                state.set_live('verify', frac, msg)
+            except Exception:
+                pass
+
+        try:
+            msg, ok = await run.io_bound(
+                detection.run_verify, vp, progress_callback=_prog,
+                task_token=token, only_missing=True, only_ts=only_ts, force=True)
+        except Exception as _e:
+            state.release_task(token)  # io_bound 未启动/启动即异常时后台 finally 不会执行
+            _set_status(f'❌ 补跑 AI 复核异常: {_e}', 'err')
+            return
+        _set_status(msg, 'ok' if ok else 'err')
+        _refresh_result_cards()
 
     def _open_output_dir():
         try:
@@ -2577,7 +2832,7 @@ def main_page():
         with app_shell:
             ui.timer(0, _sync_inspector, once=True)
         _note = ''
-        if (goal_verifier.is_enabled() and _clip.get("mark") in ("keep", "reject")
+        if (_clip.get("mark") in ("keep", "reject")
                 and _clip.get("mark_source") == "auto"):
             # 「预览即人工复核」要重写整份历史（数百 ms）：先播再丢后台落盘，
             # 旧实现是 await 完了才换源，点片段到出画面白白多等一次磁盘写
@@ -3177,6 +3432,17 @@ def main_page():
                 verify_stop_btn.classes(add='hidden')
                 verify_stop_btn.set_text('取消复核')
                 verify_stop_btn.enable()
+                # 复核结束/取消后把状态与视图收回来：否则会一直停在
+                # 「AI 复核排队中...」+ 进度面板，看起来像还在跑
+                try:
+                    _sess = state.session_for(state.video_state.get('path') or '')
+                    _vm = (_sess or {}).get('verify_msg') or 'AI 复核已结束'
+                except Exception:
+                    _vm = 'AI 复核已结束'
+                result_status.set_text(_vm)
+                if state.live_progress.get('detect') is None \
+                        and state.live_progress.get('batch') is None:
+                    _show_right_pane('result')
             # L5：AI 开关的实际状态是进程级全局量，ui.switch 只在建页时读一次 →
             # 其他标签页切换后本页开关显示会与实际不符。timer 顺手同步（仅在
             # 真的不一致时才写，否则每 0.4s 下发一次无意义的更新；写入期间用

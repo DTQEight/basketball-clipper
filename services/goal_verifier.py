@@ -35,6 +35,7 @@ import hashlib
 import json
 import logging
 import os
+import queue
 import threading
 import time
 from pathlib import Path
@@ -101,6 +102,11 @@ CALIB_MIN_CLIPS = 20    # 本场候选数少于它时 Q0.95 不稳，回退为�
 
 # A 臂单批候选数：A 臂逐帧 YOLO 很慢（约 6.5s/候选），分批只为刷 UI 进度
 A_BATCH = 8
+
+# 视觉三臂单批片段数（每片段 16 帧筐心块）。实测 4 → 8 在 GTX 1650 上
+# 对整场耗时无可测差异（41 球场次 2.47s/球 vs 2.44s/球），瓶颈是逐片段的
+# seek+解码而不是批推理，故保持 4（旧口径，且批更大在 4GB 卡上留的余量更少）。
+VIS_BATCH = 4
 
 
 # ===== A 臂：手工特征 LGBM =====
@@ -836,144 +842,163 @@ def _score_visual(video_path, clips, hoop, on_progress=None, cancel_check=None):
     _log.info("goal_verifier: [B/Flow/VM] 开始打分 %d 个候选（B=%s Flow=%s VM=%s）",
               len(todo), bool(b_nets), bool(flow_nets), vm is not None)
 
-    blocks = []  # [(clip, (16,224,224,3) uint8 BGR)]
-    reader = None
-    try:
-        _log.info("goal_verifier: [B/Flow/VM] 抽帧开始（单 reader 顺序解码）")
-        # single_thread：A 臂刚跑完 YOLO CUDA，再走 PyAV 帧线程池解码会偶发
-        # 永久卡死（与 read_frame 同一规避，见 video_io.VideoReader 注释）
-        reader = VideoReader(video_path, single_thread=True)
-        fps, total = reader.fps, reader.total
-        for k, c in enumerate(todo):
-            if _cancelled(cancel_check):
-                _log.info("goal_verifier: [B/Flow/VM] 抽帧阶段检测到取消（%d/%d），提前结束",
-                          k, len(todo))
-                return
-            ts = float(c["ts"])
-            frames = np.zeros((n_frames, 224, 224, 3), dtype=np.uint8)
-            # offsets 单调递增 → 顺序解码到最后一帧（同 extract_frames_b.main）
-            last = max(0, min(int((ts + frame_offs[-1]) * fps), total - 1))
-            want = {}
-            for i, off in enumerate(frame_offs):
-                fidx = max(0, min(int((ts + off) * fps), total - 1))
-                want[fidx] = i
-            got = 0
-            for fidx, frame in reader.iter_frames(start=min(want), end=last + 1):
-                if fidx in want:
-                    frames[want[fidx]] = crop_hoop(frame, hoop)
-                    got += 1
-                    if got >= n_frames:
-                        break
-            if got >= min_valid:
-                blocks.append((c, frames))
-            if on_progress and (k + 1) % 8 == 0:
-                # 抽帧（解码）占视觉阶段前半：让进度在长时间解码里也能动
-                on_progress(0.5 * (k + 1) / len(todo),
-                            f'三臂抽帧 {k + 1}/{len(todo)}')
-                _log.info("goal_verifier: [B/Flow/VM] 抽帧 %d/%d（已有 %d 个有效块）",
-                          k + 1, len(todo), len(blocks))
-    except Exception as e:
-        _log.warning("goal_verifier: 筐心块抽帧失败 %s: %s", video_path, e)
-        return
-    finally:
-        if reader is not None:
-            try:
-                reader.close()
-            except Exception:
-                pass
-    if on_progress:
-        on_progress(0.5, f'三臂抽帧 {len(blocks)}/{len(todo)}')
-    _log.info("goal_verifier: [B/Flow/VM] 抽帧完成 %d/%d，进入 GPU 推理",
-              len(blocks), len(todo))
+    # 抽帧（CPU/IO）与三臂推理（GPU）流水线化：生产者线程顺序解出各片段的 16 帧
+    # 筐心块，消费者攒 VIS_BATCH 个块跑推理。实测 1080p 抽帧 0.6~0.9s/片段 原本
+    # 全串行压在关键路径上；拆开后解码与 GPU 重叠，输出块与顺序不变。
+    block_q = queue.Queue(maxsize=VIS_BATCH * 2)
+    dec_errors = []
+    n_produced = [0]
 
-    # 网区三带方向序列（弱证据，顺带算，不额外解码）：只写字段供检查器展示
-    for _c, _fr in blocks:
+    def _producer():
+        reader = None
         try:
-            _seq, _zones = _net_zone_sequence(_fr)
-            if _seq:
-                _c["net_seq"] = _seq
-            if _zones:
-                _c["net_seq_z"] = _zones
-        except Exception:
-            pass
+            _log.info("goal_verifier: [B/Flow/VM] 抽帧开始（单 reader 顺序解码）")
+            # single_thread：A 臂刚跑完 YOLO CUDA，再走 PyAV 帧线程池解码会偶发
+            # 永久卡死（与 read_frame 同一规避，见 video_io.VideoReader 注释）
+            reader = VideoReader(video_path, single_thread=True)
+            fps, total = reader.fps, reader.total
+            for k, c in enumerate(todo):
+                if _cancelled(cancel_check):
+                    _log.info("goal_verifier: [B/Flow/VM] 抽帧阶段检测到取消（%d/%d），"
+                              "提前结束", k, len(todo))
+                    return
+                ts = float(c["ts"])
+                frames = np.zeros((n_frames, 224, 224, 3), dtype=np.uint8)
+                # offsets 单调递增 → 顺序解码到最后一帧（同 extract_frames_b.main）
+                last = max(0, min(int((ts + frame_offs[-1]) * fps), total - 1))
+                want = {}
+                for i, off in enumerate(frame_offs):
+                    fidx = max(0, min(int((ts + off) * fps), total - 1))
+                    want[fidx] = i
+                got = 0
+                for fidx, frame in reader.iter_frames(start=min(want), end=last + 1):
+                    if fidx in want:
+                        frames[want[fidx]] = crop_hoop(frame, hoop)
+                        got += 1
+                        if got >= n_frames:
+                            break
+                if got >= min_valid:
+                    # 网区三带方向序列（弱证据，顺带算，不额外解码）：只写字段供检查器展示
+                    try:
+                        _seq, _zones = _net_zone_sequence(frames)
+                        if _seq:
+                            c["net_seq"] = _seq
+                        if _zones:
+                            c["net_seq_z"] = _zones
+                    except Exception:
+                        pass
+                    block_q.put((c, frames))
+                    n_produced[0] += 1
+                if on_progress and (k + 1) % 8 == 0:
+                    # 抽帧（解码）占视觉阶段前半：让进度在长时间解码里也能动
+                    on_progress(0.5 * (k + 1) / len(todo),
+                                f'三臂抽帧 {k + 1}/{len(todo)}')
+                    _log.info("goal_verifier: [B/Flow/VM] 抽帧 %d/%d（已产出 %d 个有效块）",
+                              k + 1, len(todo), n_produced[0])
+        except Exception as e:
+            dec_errors.append(e)
+            _log.warning("goal_verifier: 筐心块抽帧失败 %s: %s", video_path, e)
+        finally:
+            if reader is not None:
+                try:
+                    reader.close()
+                except Exception:
+                    pass
+            block_q.put(None)
 
-    # 批量 GPU 推理（4 片段 = 64 帧/批，同训练特征提取的显存预算）
+    def _infer(chunk, bn):
+        """对一批（<=VIS_BATCH）筐心块跑三臂推理，就地写各臂分。"""
+        # ---- B 臂：帧特征 → bigru/pool 双头均值 ----
+        # 预处理按骨干口径分流：SimCLR 用裸 /255（编码器这么训的），
+        # 退回 ImageNet 时才是 mean/std
+        # 与 Flow 臂对称：本臂不可用（None）或推理失败时只跳过它，不连累其它臂
+        if b_nets:
+            _log.info("goal_verifier: [B/Flow/VM] 批 %d：B 臂推理…", bn)
+            try:
+                arr = np.concatenate([b[1] for b in chunk]).astype(np.float32) / 255.0
+                arr = arr[..., ::-1]  # BGR→RGB
+                arr = np.ascontiguousarray(arr.transpose(0, 3, 1, 2))
+                with torch.no_grad():
+                    t = torch.from_numpy(arr).to(device)
+                    if b_pre == "imagenet":
+                        t = (t - mean) / std
+                    feat = b_resnet(t)  # (N*16, 512)
+                    for j, (c, _) in enumerate(chunk):
+                        f = feat[j * n_frames:(j + 1) * n_frames].unsqueeze(0)
+                        ps = [float(torch.sigmoid(n(f)).item()) for n in b_nets]
+                        c["score_b"] = round(sum(ps) / len(ps), 3)
+            except Exception as e:
+                _log.warning("goal_verifier: B 臂推理失败（跳过该臂）: %s", e)
+                for c, _ in chunk:
+                    c.pop("score_b", None)
+        # ---- Flow 臂：光流幅度序列 → ResNet18 → bigru ----
+        # 与 B 臂同理按骨干口径分流：光流 SimCLR 用裸 /255，退回
+        # ImageNet 时才是 mean/std（两套口径不能混）
+        if flow_nets:
+            _log.info("goal_verifier: [B/Flow/VM] 批 %d：Flow 臂推理…", bn)
+            try:
+                fmap_blocks = [_flow_maps(b[1]) for b in chunk]
+                farr = np.concatenate(fmap_blocks).astype(np.float32) / 255.0
+                farr = np.ascontiguousarray(farr.transpose(0, 3, 1, 2))
+                with torch.no_grad():
+                    ft = torch.from_numpy(farr).to(device)
+                    if flow_pre == "imagenet":
+                        ft = (ft - mean) / std
+                    ffeat = flow_resnet(ft)  # (N*15, 512)
+                    for j, (c, _) in enumerate(chunk):
+                        nf = fmap_blocks[j].shape[0]
+                        ff = ffeat[j * nf:(j + 1) * nf].unsqueeze(0)
+                        ps = [float(torch.sigmoid(n(ff)).item())
+                              for n in flow_nets]
+                        c["score_flow"] = round(sum(ps) / len(ps), 3)
+            except Exception as e:
+                _log.warning("goal_verifier: Flow 臂推理失败（跳过该臂）: %s", e)
+                for c, _ in chunk:
+                    c.pop("score_flow", None)
+        # ---- VM 臂：VideoMAE 768 维 → LGBM Booster ----
+        if vm is not None:
+            _log.info("goal_verifier: [B/Flow/VM] 批 %d：VM 臂推理…", bn)
+            try:
+                with torch.no_grad():
+                    t_in = torch.cat(
+                        [vm["to_input"](b, vm["device"], vm["dtype"])
+                         for _, b in chunk], dim=0)
+                    out = vm["model"](pixel_values=t_in)
+                    vfeat = out.last_hidden_state.float().mean(dim=1)
+                preds = vm["booster"].predict(vfeat.cpu().numpy())
+                for (c, _), p in zip(chunk, preds):
+                    c["score_vm"] = round(min(max(float(p), 0.0), 1.0), 3)
+            except Exception as e:
+                _log.warning("goal_verifier: VM 臂推理失败（跳过该臂）: %s", e)
+                for c, _ in chunk:
+                    c.pop("score_vm", None)
+
+    prod_th = threading.Thread(target=_producer, daemon=True)
+    prod_th.start()
+    batch, n_inferred, bn = [], 0, 0
     try:
-        n_chunks = (len(blocks) + 3) // 4
-        for i in range(0, len(blocks), 4):
+        while True:
+            item = block_q.get()
+            if item is None:
+                break
+            batch.append(item)
+            if len(batch) < VIS_BATCH:
+                continue
             if _cancelled(cancel_check):
                 _log.info("goal_verifier: [B/Flow/VM] 推理阶段检测到取消（%d/%d），提前结束",
-                          i, len(blocks))
+                          n_inferred, len(todo))
                 return
-            chunk = blocks[i:i + 4]
-            bn = i // 4 + 1
+            bn += 1
             if on_progress:
-                on_progress(0.5 + 0.5 * i / max(len(blocks), 1),
-                            f'三臂推理 {i}/{len(blocks)}')
-            # ---- B 臂：帧特征 → bigru/pool 双头均值 ----
-            # 预处理按骨干口径分流：SimCLR 用裸 /255（编码器这么训的），
-            # 退回 ImageNet 时才是 mean/std
-            # 与 Flow 臂对称：本臂不可用（None）或推理失败时只跳过它，不连累其它臂
-            if b_nets:
-                _log.info("goal_verifier: [B/Flow/VM] 批 %d/%d：B 臂推理…", bn, n_chunks)
-                try:
-                    arr = np.concatenate([b[1] for b in chunk]).astype(np.float32) / 255.0
-                    arr = arr[..., ::-1]  # BGR→RGB
-                    arr = np.ascontiguousarray(arr.transpose(0, 3, 1, 2))
-                    with torch.no_grad():
-                        t = torch.from_numpy(arr).to(device)
-                        if b_pre == "imagenet":
-                            t = (t - mean) / std
-                        feat = b_resnet(t)  # (N*16, 512)
-                        for j, (c, _) in enumerate(chunk):
-                            f = feat[j * n_frames:(j + 1) * n_frames].unsqueeze(0)
-                            ps = [float(torch.sigmoid(n(f)).item()) for n in b_nets]
-                            c["score_b"] = round(sum(ps) / len(ps), 3)
-                except Exception as e:
-                    _log.warning("goal_verifier: B 臂推理失败（跳过该臂）: %s", e)
-                    for c, _ in chunk:
-                        c.pop("score_b", None)
-            # ---- Flow 臂：光流幅度序列 → ResNet18 → bigru ----
-            # 与 B 臂同理按骨干口径分流：光流 SimCLR 用裸 /255，退回
-            # ImageNet 时才是 mean/std（两套口径不能混）
-            if flow_nets:
-                _log.info("goal_verifier: [B/Flow/VM] 批 %d/%d：Flow 臂推理…", bn, n_chunks)
-                try:
-                    fmap_blocks = [_flow_maps(b[1]) for b in chunk]
-                    farr = np.concatenate(fmap_blocks).astype(np.float32) / 255.0
-                    farr = np.ascontiguousarray(farr.transpose(0, 3, 1, 2))
-                    with torch.no_grad():
-                        ft = torch.from_numpy(farr).to(device)
-                        if flow_pre == "imagenet":
-                            ft = (ft - mean) / std
-                        ffeat = flow_resnet(ft)  # (N*15, 512)
-                        for j, (c, _) in enumerate(chunk):
-                            nf = fmap_blocks[j].shape[0]
-                            ff = ffeat[j * nf:(j + 1) * nf].unsqueeze(0)
-                            ps = [float(torch.sigmoid(n(ff)).item())
-                                  for n in flow_nets]
-                            c["score_flow"] = round(sum(ps) / len(ps), 3)
-                except Exception as e:
-                    _log.warning("goal_verifier: Flow 臂推理失败（跳过该臂）: %s", e)
-                    for c, _ in chunk:
-                        c.pop("score_flow", None)
-            # ---- VM 臂：VideoMAE 768 维 → LGBM Booster ----
-            if vm is not None:
-                _log.info("goal_verifier: [B/Flow/VM] 批 %d/%d：VM 臂推理…", bn, n_chunks)
-                try:
-                    with torch.no_grad():
-                        t_in = torch.cat(
-                            [vm["to_input"](b, vm["device"], vm["dtype"])
-                             for _, b in chunk], dim=0)
-                        out = vm["model"](pixel_values=t_in)
-                        vfeat = out.last_hidden_state.float().mean(dim=1)
-                    preds = vm["booster"].predict(vfeat.cpu().numpy())
-                    for (c, _), p in zip(chunk, preds):
-                        c["score_vm"] = round(min(max(float(p), 0.0), 1.0), 3)
-                except Exception as e:
-                    _log.warning("goal_verifier: VM 臂推理失败（跳过该臂）: %s", e)
-                    for c, _ in chunk:
-                        c.pop("score_vm", None)
+                on_progress(0.5 + 0.5 * n_inferred / max(len(todo), 1),
+                            f'三臂推理 {n_inferred}/{len(todo)}')
+            _infer(batch, bn)
+            n_inferred += len(batch)
+            batch = []
+        if batch and not _cancelled(cancel_check):
+            bn += 1
+            _infer(batch, bn)
+            n_inferred += len(batch)
     except Exception as e:
         _log.warning("goal_verifier: 三臂推理失败 %s: %s", video_path, e)
         # 逐批推进，异常可能出现在中途 → todo 里只有一部分片段拿到了臂分。
@@ -984,7 +1009,11 @@ def _score_visual(video_path, clips, hoop, on_progress=None, cancel_check=None):
                 _c.pop(_k, None)
     else:
         _log.info("goal_verifier: [B/Flow/VM] GPU 推理完成（%d 批 / %d 片段）",
-                  (len(blocks) + 3) // 4, len(blocks))
+                  bn, n_inferred)
+    finally:
+        prod_th.join(timeout=5)
+        if dec_errors:
+            _log.warning("goal_verifier: 筐心块抽帧异常 %s: %s", video_path, dec_errors[0])
 
 
 def _score_lgbm(video_path, clips, hoop, on_progress=None, cancel_check=None):
@@ -1160,14 +1189,17 @@ def score_clips(video_path, clips, hoop, progress=None, cancel_check=None):
     return n
 
 
-def mark_auto(clips, video_path, hoop, progress=None, cancel_check=None):
+def mark_auto(clips, video_path, hoop, progress=None, cancel_check=None,
+              force=False):
     """给 clips 打上 auto 标记（就地修改）。返回自动通过的数量。
 
     clip 需含 "ts"；会新增 verify_score / auto（及各臂分供排查）。
     progress: 可选进度回调（见 score_clips）。
+    force: 开关关闭时也照跑（审核台「补本球」等手动补跑用——「AI 复核（四臂）」
+           开关只决定检测时要不要自动跑一步，不是禁止手动复核的总开关）。
     **只标记，不删除候选**；任何异常都不抛出——打分是增强功能，失败必须静默降级。
     """
-    if not clips or not is_enabled():
+    if not clips or (not is_enabled() and not force):
         # 关闭「AI 识别」时兜底：调用方已判过开关，这里再判一次，
         # 避免将来新增调用点漏判而白跑一遍四臂推理
         return 0
