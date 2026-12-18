@@ -297,9 +297,12 @@ def main_page():
   window.__bbPlayResultVideo = function (want) {
     var el = document.querySelector('video.result-video-el');
     if (!el) return;
+    // 连点多条时旧轮询作废，避免旧请求超时后把用户后来手动暂停的视频又 play 起来
+    var seq = (window.__bbPlayResultSeq || 0) + 1;
+    window.__bbPlayResultSeq = seq;
     var done = false;
     function attempt() {
-      if (done) return;
+      if (done || window.__bbPlayResultSeq !== seq) return;
       done = true;
       try {
         var p = el.play();
@@ -314,6 +317,7 @@ def main_page():
     if (ready()) { attempt(); return; }
     var tries = 0;
     var timer = setInterval(function () {
+      if (window.__bbPlayResultSeq !== seq) { clearInterval(timer); return; }
       tries++;
       if (ready()) { clearInterval(timer); attempt(); }
       else if (tries > 240) { clearInterval(timer); attempt(); }
@@ -963,6 +967,49 @@ def main_page():
         _refresh_result_cards()
         _show_right_pane('result')
 
+    def _reset_highlights_view():
+        """切场次/重跑识别后旧集锦已不属于当前结果：暂停清源并隐藏「集锦」页签。"""
+        try:
+            highlights_video_el.run_method('pause')
+        except Exception:
+            pass
+        try:
+            highlights_video_el.set_source('')
+        except Exception:
+            pass
+        try:
+            _tab_hl.classes(add='hidden')
+        except Exception:
+            pass
+        if _right_pane["mode"] == 'highlights':
+            _show_right_pane('preview')
+
+    def _sync_after_view_switch():
+        """切换查看的场次/快照后同步播放器与集锦入口。
+
+        列表已换成另一场时，旧源（上一场的片段/集锦）不能继续留在 <video> 里；
+        若当前正停在结果页，还要自动播放新列表的选中行。
+        """
+        _reset_highlights_view()
+        try:
+            _cur_paths = {c.get("path") for c in _cards_clips()}
+            if _result_src["path"] not in _cur_paths:
+                _result_src["path"] = None
+                try:
+                    result_video_el.run_method('pause')
+                except Exception:
+                    pass
+                try:
+                    result_video_el.set_source('')
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        if _right_pane["mode"] == 'result':
+            _auto_idx = _list_sel.get("idx")
+            if isinstance(_auto_idx, int):
+                ui.timer(0, lambda _i=_auto_idx: _on_preview_clip(_i), once=True)
+
     def _sync_insert_row():
         """补录输入行的显隐只看「有没有可预览的视频」，不跟随右侧面板模式。
 
@@ -1035,12 +1082,31 @@ def main_page():
         # 补录输入行独立同步（见 _sync_insert_row 的说明）
         _sync_insert_row()
         # 进「结果片段」时若还没有正在播的片段 → 自动播当前选中行，
-        # 否则 <video> 没有源，用户看到的就是一块黑屏
-        if mode == 'result' and _result_src["path"] is None:
+        # 否则 <video> 没有源，用户看到的就是一块黑屏。
+        # 切了场次/重新检测后旧源不属于当前列表，要先清掉旧源（否则同块 <video>
+        # 会残留上一场的画面且因 _result_src 非空而不触发自动起播）。
+        if mode == 'result':
             try:
+                _cur_paths = {c.get("path") for c in _cards_clips()}
+                if _result_src["path"] not in _cur_paths:
+                    _result_src["path"] = None
+                    try:
+                        result_video_el.run_method('pause')
+                    except Exception:
+                        pass
+                    try:
+                        result_video_el.set_source('')
+                    except Exception:
+                        pass
                 _auto_idx = _list_sel.get("idx")
-                if _auto_idx is not None:
-                    ui.timer(0, lambda: _on_preview_clip(_auto_idx), once=True)
+                _clips = _cards_clips()
+                if isinstance(_auto_idx, int) and 0 <= _auto_idx < len(_clips):
+                    _sel_path = _clips[_auto_idx].get("path")
+                    if _result_src["path"] and _result_src["path"] == _sel_path:
+                        # 同一片段已在播放器里：切回结果页时直接恢复播放
+                        _play_result_video_when_ready()
+                    else:
+                        ui.timer(0, lambda _i=_auto_idx: _on_preview_clip(_i), once=True)
             except Exception:
                 pass
         # 顶部 tab 高亮跟随四态（progress 时三段都不选中）
@@ -1200,6 +1266,8 @@ def main_page():
         finally:
             state.release_task(token)
         _refresh_result_cards()
+        if ok and _right_pane["mode"] == 'result':
+            _sync_after_view_switch()
         _set_status(msg, 'ok' if ok else 'err')
 
     # ====== 全局任务互斥：锁在 services.state（进程级，跨页面连接/刷新共享）======
@@ -1241,6 +1309,9 @@ def main_page():
             # 已完成的审核结果会从内存里消失（历史里还有，但快照/人工删减就丢了）
             state.activate_session(None)
             _cards_video["path"] = None  # 离开快照查看模式
+            _list_sel["idx"] = None
+            _reset_list_filter()
+            _reset_highlights_view()
             _refresh_result_cards()
             state.batch_files = files
             state.batch_calibs = {}
@@ -1294,6 +1365,9 @@ def main_page():
         # 正常路径锁由 load_video 内部 finally 释放（锁归任务本体）
         if frame is not None:
             # 切换视频：仅清 UI 卡片容器缓存（state 已由 load_video 清空）
+            _list_sel["idx"] = None
+            _reset_list_filter()
+            _reset_highlights_view()
             _refresh_result_cards()
             b64 = video_utils.frame_to_base64(frame)
             preview_image.set_source(b64)
@@ -1401,7 +1475,10 @@ def main_page():
             if path and path in state.batch_results:
                 _sync_batch_sel(path)
                 _cards_video["path"] = path
+                _list_sel["idx"] = None
+                _reset_list_filter()
                 _refresh_result_cards()
+                _sync_after_view_switch()
                 _set_status(f'查看: {os.path.basename(path)} | '
                             f'{len(state.batch_results[path]["goals"])} 个进球 | 后台检测继续', 'info')
                 return
@@ -1452,6 +1529,9 @@ def main_page():
                 frame, info, status = None, "", f"❌ 加载视频异常: {_e}\n{traceback.format_exc()}"
                 state.release_task(token)  # io_bound 未启动/启动即异常时后台 finally 不会执行
             _show_right_pane('preview')
+            _list_sel["idx"] = None
+            _reset_list_filter()
+            _reset_highlights_view()
             if frame is not None:
                 b64 = video_utils.frame_to_base64(frame)
                 preview_image.set_source(b64)
@@ -1512,6 +1592,7 @@ def main_page():
         state.cancel_event.clear()
         _START_STAMP["batch"] = time.time()  # 双击去抖基准
         _CANCEL_REQ["batch"] = False  # 新一轮启动：清掉上一轮残留的取消标记
+        _reset_highlights_view()  # 旧结果对应的集锦失效
         batch_progress_strip.classes(remove='hidden')  # 显示常驻迷你进度条
         batch_mini_bar.set_value(0)
         batch_mini_text.set_text('后台识别中')
@@ -1590,7 +1671,9 @@ def main_page():
         batch_run_btn.enable()
         batch_progress_strip.classes(add='hidden')  # 批量结束，隐藏迷你进度条
         state.clear_live('batch')
-        _show_right_pane('preview')
+        # 用户若正停在「结果片段」审核已完成的快照，收尾不要把他顶回预览页
+        if _right_pane["mode"] not in ('result', 'highlights'):
+            _show_right_pane('preview')
         _set_status(status, 'ok' if ok else 'err')
         # 批量结束后：用户查看中的快照保留显示；否则回全局模式显示最后一个视频的结果
         if _cards_video["path"] not in state.batch_results:
@@ -1823,6 +1906,7 @@ def main_page():
         state.cancel_event.clear()
         _START_STAMP["detect"] = time.time()  # 双击去抖基准
         _CANCEL_REQ["detect"] = False  # 新一轮启动：清掉上一轮残留的取消标记
+        _reset_highlights_view()  # 旧结果对应的集锦失效
         detect_btn.set_text('取消')
         detect_btn.enable()
         # 写入共享进度槽：刷新后新页面可恢复"运行中"UI（timer 轮询）
@@ -1865,8 +1949,10 @@ def main_page():
             state.release_task(token)  # io_bound 未启动/启动即异常时后台 finally 不会执行
         # 注意：正常路径锁由 run_detect 内部 finally 释放（锁归任务本体；
         # 刷新页面只是新页面不再自动刷新，收尾逻辑照常执行）
-        # 隐藏进度条，显示预览图（无论成功/失败/取消，都回到一致的 preview 态，避免视频重叠）
-        _show_right_pane('preview')
+        # 隐藏进度条，显示预览图（无论成功/失败/取消，都回到一致的 preview 态，避免视频重叠）；
+        # 但用户若一直在「结果片段」边跑边审，检测收尾不能把他从正在播的片段页顶回预览页
+        if _right_pane["mode"] not in ('result', 'highlights'):
+            _show_right_pane('preview')
         if not ok and state.cancel_event.is_set():
             _set_status(status, 'info')  # 用户取消属中性提示，不用红色
         else:
@@ -2431,6 +2517,18 @@ def main_page():
         _list_filter["q"] = _q
         _refresh_result_cards_soon()
 
+    def _reset_list_filter():
+        """切换场次后重置左栏筛选/搜索，避免上一场的筛选条件把新场片段全部隐藏。"""
+        _list_filter["mode"] = "all"
+        _list_filter["q"] = ""
+        _cards_video["pending_only"] = False
+        try:
+            if filter_input.value:
+                filter_input.set_value('')
+        except Exception:
+            pass
+        _style_chips()
+
     def _ai_badge_info(clip):
         """AI 徽章：返回 (text, style, tooltip) 或 None（无分数时不显示）。
 
@@ -2968,6 +3066,7 @@ def main_page():
             _sync_inspector()
             _set_status('片段已失效，请重新检测/加载', 'info')
             return
+        _was_result = (_right_pane["mode"] == 'result')
         if _result_src["path"] != path:
             # 换源会注销旧媒体路由并重建浏览器解码管线：先暂停释放旧解码器，
             # 否则新旧两条解码管线短时并存，首帧/前几秒最容易掉帧
@@ -2978,8 +3077,10 @@ def main_page():
             result_video_el.set_source(path)
             _result_src["path"] = path
         _show_right_pane('result')
-        # 自动播放（同路径时直接 play：已播完会按规范从头开始，无需重新换源）
-        _play_result_video_when_ready()
+        # 自动播放（同路径时直接 play：已播完会按规范从头开始，无需重新换源）；
+        # 从其它面板切进结果页时 _show_right_pane 已负责起播，避免重复下发
+        if _was_result:
+            _play_result_video_when_ready()
         # 播放已下发，再用一次性 timer 重建检查器（让出本轮事件循环）
         # Keyboard and next/previous navigation run in their own asyncio task.
         # Give the deferred UI update a page slot in those paths as well.
@@ -3501,6 +3602,9 @@ def main_page():
         batch_panel.classes(add='hidden')
         batch_switch.visible = False  # 历史加载回到单视频模式，左栏切换器一并隐藏
         _cards_video["path"] = None
+        _list_sel["idx"] = None
+        _reset_list_filter()
+        _reset_highlights_view()
         info_text.set_text(info)
         _set_status(status or info or '历史记录加载失败，请检查源视频是否存在',
                     'ok' if frame is not None else 'err')
@@ -3653,8 +3757,10 @@ def main_page():
                 except Exception:
                     _vm = 'AI 复核已结束'
                 result_status.set_text(_vm)
+                # 仅在仍停留在进度面板时切回结果页；用户已手动切到原始预览或其它视图则不打断
                 if state.live_progress.get('detect') is None \
-                        and state.live_progress.get('batch') is None:
+                        and state.live_progress.get('batch') is None \
+                        and _right_pane["mode"] == 'progress':
                     _show_right_pane('result')
             # L5：AI 开关的实际状态是进程级全局量，ui.switch 只在建页时读一次 →
             # 其他标签页切换后本页开关显示会与实际不符。timer 顺手同步（仅在
