@@ -24,6 +24,7 @@ import re
 import sys
 import time
 import asyncio
+import json
 from pathlib import Path
 
 def _get_bundle_root() -> Path:
@@ -284,6 +285,43 @@ def main_page():
 })();
 </script>
 ''')
+    # 结果播放器「换源后等就绪再 play」：
+    # NiceGUI 的 ui.video 把代码里的 prop `src` 经 video.js 的 computed_src 在 Vue
+    # updated 钩子里才真正写到 <video> 上；set_source() 紧接着 run_method('play')
+    # 会打到旧/空的 src 上（play() 被拒且无提示）→ 首个片段黑屏/不播，必须切到第二段
+    # 再切回第一段才恢复。这里由前端等 currentSrc 指到新路由且 readyState>=2 再 play。
+    ui.add_body_html('''
+<script>
+(function () {
+  if (window.__bbPlayResultVideo) return;
+  window.__bbPlayResultVideo = function (want) {
+    var el = document.querySelector('video.result-video-el');
+    if (!el) return;
+    var done = false;
+    function attempt() {
+      if (done) return;
+      done = true;
+      try {
+        var p = el.play();
+        if (p && p.catch) p.catch(function () {});
+      } catch (e) {}
+    }
+    function ready() {
+      var cur = el.currentSrc || el.src || '';
+      if (want && cur.indexOf(want) === -1) return false;
+      return el.readyState >= 2;
+    }
+    if (ready()) { attempt(); return; }
+    var tries = 0;
+    var timer = setInterval(function () {
+      tries++;
+      if (ready()) { clearInterval(timer); attempt(); }
+      else if (tries > 240) { clearInterval(timer); attempt(); }
+    }, 25);
+  };
+})();
+</script>
+''')
 
     def _tab_style(active):
         if active:
@@ -534,7 +572,7 @@ def main_page():
                         'max-width: calc(52vh * 16 / 9); margin: 0 auto')
                     # preload=auto：换源后尽快开始缓冲，减少点击片段到首帧的空窗
                     result_video_el = ui.video(src='').props('preload=auto').classes(
-                        'video-preview w-full rounded-xl hidden').style(
+                        'video-preview w-full rounded-xl hidden result-video-el').style(
                         'aspect-ratio: 16/9; max-width: calc(52vh * 16 / 9); margin: 0 auto')
                     highlights_video_el = ui.video(src='').classes('video-preview w-full rounded-xl hidden').style(
                         'aspect-ratio: 16/9; max-width: calc(52vh * 16 / 9); margin: 0 auto')
@@ -547,6 +585,14 @@ def main_page():
                         progress_bar = ui.linear_progress(show_value=False).classes('w-64 mt-2')
                         progress_detail = ui.label('').classes('text-[11px] mt-1').style(
                             'color: var(--text-secondary)')
+                        # P1 边跑边审提示：首个实时片段落盘后出现，点击直达结果页
+                        live_hint_btn = ui.button(
+                            '', on_click=lambda: _open_result_pane()).props(
+                            'flat dense no-caps').classes('hidden').style(
+                            'color: var(--accent); border: 1px solid var(--accent-border); '
+                            'background: var(--accent-weak); border-radius: var(--radius); '
+                            'height: var(--ctl-h); font-size: var(--fs-sm); '
+                            'margin-top: 6px; padding: 0 12px;')
                 with ui.column().classes('frame-tools w-full gap-1') as frame_selector_strip:
                     frame_select_container = ui.row().classes('w-full items-center gap-3 hidden')
                     with frame_select_container:
@@ -606,8 +652,7 @@ def main_page():
                                 'flat dense no-caps').style(_tab_style(True))
                             _tab_result = ui.button(
                                 '结果片段',
-                                on_click=lambda: (_show_right_pane('result'),
-                                                  _refresh_result_cards())).props(
+                                on_click=lambda: _open_result_pane()).props(
                                 'flat dense no-caps').style(_tab_style(False))
                             _tabs.update({'preview': _tab_preview, 'result': _tab_result})
                             # 单球补跑：只给当前预览的这一球重跑复核（不动其它片段）
@@ -890,9 +935,33 @@ def main_page():
     _right_pane = {"mode": "preview"}
     # P1 实时出片：记录上次渲染时的片段数，检测中数量变化才重建列表
     _live_clip_n = {"n": 0}
+    _live_first = {"active": False, "notified": False, "hint": ""}
     # 结果播放器当前已加载的片段路径：同路径再次点击时不再 set_source
     # （每次换源都要注销旧媒体路由、销毁并重建浏览器解码管线，连续审核尤卡）
     _result_src = {"path": None}
+
+    def _play_result_video_when_ready():
+        """换源后等前端 <video> 真正拿到新 src 且缓冲到可播放再 play。
+
+        NiceGUI 的 video.js 在 Vue updated 钩子里才把 computed_src 写进 DOM，
+        服务端 set_source() 后立刻 run_method('play') 会打到旧/空 src 上。
+        """
+        try:
+            _want = getattr(result_video_el, 'auto_route', None) or ''
+            ui.run_javascript(
+                'window.__bbPlayResultVideo && window.__bbPlayResultVideo('
+                + json.dumps(_want) + ')')
+        except Exception:
+            try:
+                result_video_el.run_method('play')
+            except Exception:
+                pass
+
+    def _open_result_pane():
+        """先进结果页并刷新列表：刷新会把选中行落到第一行，随后 _show_right_pane
+        才能在无已加载源时自动起播该行（顺序反过来会因选中行还是空而不起播）。"""
+        _refresh_result_cards()
+        _show_right_pane('result')
 
     def _sync_insert_row():
         """补录输入行的显隐只看「有没有可预览的视频」，不跟随右侧面板模式。
@@ -2910,7 +2979,7 @@ def main_page():
             _result_src["path"] = path
         _show_right_pane('result')
         # 自动播放（同路径时直接 play：已播完会按规范从头开始，无需重新换源）
-        result_video_el.run_method('play')
+        _play_result_video_when_ready()
         # 播放已下发，再用一次性 timer 重建检查器（让出本轮事件循环）
         # Keyboard and next/previous navigation run in their own asyncio task.
         # Give the deferred UI update a page slot in those paths as well.
@@ -3462,6 +3531,24 @@ def main_page():
                 progress_bar.set_value(d["pct"] / 100)
                 progress_text.set_text('检测中...' if d["pct"] < 80 else '生成预览片段...')
                 progress_detail.set_text(d["msg"])
+                # 首个实时片段落盘提示：进度页显示可点击入口 + 全页 toast 一次
+                if not _live_first["active"]:
+                    _live_first["active"] = True
+                    _live_first["notified"] = False
+                _n_live = len(state.last_goal_clips)
+                _hint = (f'已实时生成 {_n_live} 个片段 · 点击审核 →'
+                         if _n_live > 0 else '')
+                if _live_first["hint"] != _hint:
+                    _live_first["hint"] = _hint
+                    if _hint:
+                        live_hint_btn.set_text(_hint)
+                        live_hint_btn.classes(remove='hidden')
+                    else:
+                        live_hint_btn.classes(add='hidden')
+                if _n_live > 0 and not _live_first["notified"]:
+                    _live_first["notified"] = True
+                    ui.notify('首个片段已生成，可开始边跑边审', type='positive',
+                              position='top', timeout=2400)
                 # P1 实时出片：检测跑着的过程中，用户切到「结果片段」页时，
                 # 每新增一个进球就增量刷新一次列表（进度页不受影响）
                 if _right_pane["mode"] == 'result' and _cards_video["path"] is None:
@@ -3469,6 +3556,14 @@ def main_page():
                     if _n_now != _live_clip_n["n"]:
                         _live_clip_n["n"] = _n_now
                         _refresh_result_cards()
+                        # 首个实时片段出现且播放器还没加载本场任何片段时直接起播；
+                        # 正在看旧片段（_result_src 命中当前列表）则不打断。
+                        _live_sel = _list_sel.get("idx")
+                        _live_paths = {c.get("path") for c in state.last_goal_clips}
+                        if (_live_sel is not None
+                                and _result_src["path"] not in _live_paths):
+                            ui.timer(0, lambda _i=_live_sel: _on_preview_clip(_i),
+                                     once=True)
                 # 进度同步到底栏（P1-6：进度→状态栏；右侧面板保留详细阶段）
                 result_status.set_text(f'{d["pct"]:.0f}% · {d["msg"]}')
             else:
@@ -3477,6 +3572,10 @@ def main_page():
                 if detect_btn.text in ('取消', '正在取消...'):
                     detect_btn.set_text('开始识别')
                     detect_btn.enable()
+                if _live_first["active"]:
+                    _live_first["active"] = False
+                    _live_first["hint"] = ""
+                    live_hint_btn.classes(add='hidden')
             b = state.live_progress["batch"]
             # 非检测期停留在「结果片段」页：片段数变化（后台复核/历史变化）时也补一次
             if (d is None and b is None and _right_pane["mode"] == 'result'
