@@ -17,8 +17,8 @@ def test_complete_requires_all_kept_have_points_and_person():
     # 只标了人物，没标得分 → 不切换
     assert not review_flow.is_video_review_complete(
         [_clip(points=2, person="小罗"), _clip(points=0, person="智")])
-    # 还有未判定片段 → 不切换
-    assert not review_flow.is_video_review_complete(
+    # 未标记的待审片段不阻塞：只看保留进球的得分、人物两个条件
+    assert review_flow.is_video_review_complete(
         [_clip(points=2, person="小罗"), _clip(mark=None, points=None, person=None)])
     # 没有保留片段 / 空列表 → 不自动切
     assert not review_flow.is_video_review_complete(
