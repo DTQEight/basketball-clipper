@@ -41,7 +41,7 @@ import numpy as np
 from fastapi import Request
 from nicegui import ui, app
 
-from services import state, detection, video_utils, goal_verifier, thumbnails
+from services import state, detection, video_utils, goal_verifier, thumbnails, review_flow
 from ui import theme
 
 # 主按钮启动时刻（模块级，跨页面连接/刷新共享）：
@@ -2079,9 +2079,11 @@ def main_page():
             clips_override=clips, history_path=history_path)
         if _active_view_key() != view_key:
             return
-        if _save_failed(status):
+        _saved_ok = not _save_failed(status)
+        if not _saved_ok:
             if await _sync_labels_with_retry(history_path, clips, view_key):
                 status = f"人物分类已保存：{name or '已清除分类'}（已自动补写）"
+                _saved_ok = True
             else:
                 ui.notify('人物分类未能写入历史，请勿刷新页面后重试', type='negative')
         # 有筛选/搜索时可见性可能变化，退回整表重建保证显示正确；
@@ -2091,6 +2093,8 @@ def main_page():
         else:
             _update_person_local(idx, name)
         _set_status(status, 'info')
+        if _saved_ok:
+            await _maybe_auto_advance_video(vp)
 
     def _on_person_clip(idx):
         """打开人物分类对话框：已有人物快捷选择 + 自定义新人物 + 清除分类。"""
@@ -2778,6 +2782,58 @@ def main_page():
         later = [i for i in visible if isinstance(idx, int) and i > idx]
         return later[0] if later else visible[0]
 
+    _auto_switch = {"busy": False}
+
+    def _next_review_video(current):
+        """批量队列里当前视频之后下一个可审核视频（支持批量运行中/结束后）。"""
+        files = list(state.batch_files or [])
+        if not files or current not in files:
+            return None
+        if state.current_task() == 'batch':
+            avail = set((state.batch_results or {}).keys())
+            if state.batch_current_video:
+                avail.add(state.batch_current_video)
+            return review_flow.next_batch_video(current, files, available=avail)
+        avail = set()
+        for f in files:
+            if f in (state.batch_results or {}):
+                avail.add(f)
+                continue
+            try:
+                if os.path.isfile(state._history_file_for(f)):
+                    avail.add(f)
+            except Exception:
+                pass
+        return review_flow.next_batch_video(current, files, available=avail)
+
+    async def _maybe_auto_advance_video(video_path):
+        """当前视频所有保留进球都确认得分+人物后，自动切下一个视频。
+
+        只标了得分、只标了人物、还有未判定片段，都不切换。
+        """
+        if _auto_switch["busy"] or _batch_loading:
+            return False
+        # 边跑边审时当前识别中的视频片段还在增长，不自动切走
+        if state.current_task() == 'batch' and _cards_video["path"] is None:
+            return False
+        current = (_cards_video["path"] or state.video_state.get('path')
+                   or state.batch_current_video)
+        if not video_path or current != video_path:
+            return False
+        if not review_flow.is_video_review_complete(_cards_clips()):
+            return False
+        nxt = _next_review_video(video_path)
+        if not nxt:
+            return False
+        _auto_switch["busy"] = True
+        try:
+            ui.notify(f'本场得分与人物已全部确认，自动切换到：{os.path.basename(nxt)}',
+                      type='positive', position='top', timeout=2200)
+            await _on_batch_load_video(nxt)
+            return True
+        finally:
+            _auto_switch["busy"] = False
+
     def _review_saving():
         _review_save.update(busy=True, text='正在保存…', error=False)
         try:
@@ -3301,6 +3357,8 @@ def main_page():
         # 目标按"被点的那一行之后"算，而不是当前选中项——待审筛选下这一行
         # 已被删掉、选中项被清空，用选中项会跳到第二条
         if _ok and action == 'mark_reject':
+            if await _maybe_auto_advance_video(vp):
+                return
             _nxt = _next_visible_after(idx)
             if _nxt is not None:
                 asyncio.create_task(_on_preview_clip(_nxt))
@@ -3345,9 +3403,14 @@ def main_page():
         if not _save_ok:
             ui.notify('得分未能写入历史，请勿刷新页面；再点一次该球会自动补写', type='negative')
         # 打分即视为进球 → 紧接着弹人物归属，省掉「再点一次选择人物」。
-        # 只在确实记了分时弹（清除得分不弹），刚点完的 idx 直接复用
+        # 只在确实记了分时弹（清除得分不弹），刚点完的 idx 直接复用。
+        # 若得分+人物都已全部确认则自动切下一视频，不再弹人物框。
         if pts:
-            _on_person_clip(idx)
+            _switched = False
+            if _save_ok:
+                _switched = await _maybe_auto_advance_video(vp)
+            if not _switched:
+                _on_person_clip(idx)
 
     async def _on_highlights():
         vp = _cards_video["path"]
