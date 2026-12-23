@@ -15,12 +15,21 @@ import logging
 import math
 import os
 import statistics
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
 log = logging.getLogger("hoop_locator")
 
-_ROOT = Path(__file__).resolve().parent.parent
+
+def _get_root() -> Path:
+    """资源根：开发模式=项目根，PyInstaller 冻结模式=_MEIPASS。"""
+    if getattr(sys, "frozen", False):
+        return Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent))
+    return Path(__file__).resolve().parent.parent
+
+
+_ROOT = _get_root()
 DEFAULT_HOOP_WEIGHTS = _ROOT / "weights" / "hoop.pt"
 
 # 检测模型置信度：第四节回归中新旧位置约 0.6~0.75，取 0.45 留余量
