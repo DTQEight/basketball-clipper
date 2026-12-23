@@ -240,6 +240,7 @@ class GoalDetector:
             "defer_confirmed": 0,  # 延迟确认成功（挂起期间出现球证据）
             "defer_expired": 0,    # 延迟确认超时（仍未出现球证据，丢弃）
             "baseline_updates": 0, # 滚动基准帧更新次数
+            "hoop_reanchor": 0,    # 镜头漂移后自动重设篮筐/基准帧次数
         }
         # 延迟确认中的候选（None=无）：{ts, deadline, source}
         self._defer_cand = None
@@ -276,6 +277,50 @@ class GoalDetector:
         if roi is None:
             return
         self.baseline_gray = roi.copy()
+
+    def _apply_hoop_box(self, hoop_box) -> None:
+        """更新篮筐几何与搜索区坐标（不触碰状态机/基准帧）。"""
+        self.hoop_x1, self.hoop_y1, self.hoop_x2, self.hoop_y2 = \
+            [int(v) for v in hoop_box]
+        self.hoop_cx = (self.hoop_x1 + self.hoop_x2) / 2
+        self.hoop_cy = (self.hoop_y1 + self.hoop_y2) / 2
+        self.hoop_w = self.hoop_x2 - self.hoop_x1
+        self.hoop_h = self.hoop_y2 - self.hoop_y1
+        self.hoop_top = self.hoop_y1
+        self.hoop_bot = self.hoop_y2
+        self.search_x1 = max(0, self.hoop_x1 - self.search_margin)
+        self.search_y1 = max(0, self.hoop_y1 - self.search_margin)
+        self.search_x2 = self.hoop_x2 + self.search_margin
+        self.search_y2 = self.hoop_y2 + self.search_margin
+
+    def reanchor(self, hoop_box, frame=None, frame_idx=None) -> None:
+        """镜头平移/变焦后自动重设篮筐位置与基准帧。
+
+        保留进球历史、冷却帧号（last_goal_frame）与诊断计数；清空旧坐标下的
+        轨迹/候选/球证据，避免跨位置误判。
+        """
+        self._apply_hoop_box(hoop_box)
+        self.blob_above_hoop = False
+        self.blob_in_hoop = False
+        self.blob_in_hoop_frames = 0
+        self.blob_persistent_frames = 0
+        self.blob_history.clear()
+        self.last_blob_box = None
+        self.last_above_frame = -999
+        self.last_in_hoop_frame = -999
+        self._defer_cand = None
+        self.last_diff_ratio = 0.0
+        self.ball_pos_history.clear()
+        self._ball_spot = {}
+        self._baseline_candidate_frame = None
+        self._baseline_candidate_diff = float("inf")
+        self._baseline_candidate_idx = -1
+        self._last_probe_frame = -1
+        if frame is not None:
+            self.set_baseline(frame)
+            self.last_baseline_frame_idx = (int(frame_idx)
+                                            if frame_idx is not None else -1)
+        self.diag["hoop_reanchor"] = self.diag.get("hoop_reanchor", 0) + 1
 
     def compute_roi(self, frame):
         """公开包装：预计算当前帧的搜索区 ROI（供检测循环复用，省一次重复处理）。"""
@@ -960,6 +1005,8 @@ class GoalDetector:
         预热完成时会被改写，必须随之保存（否则恢复后两条阈值路径分裂）。
         """
         state = {
+            # ---- 当前篮筐框（自动重锚定后可能与初始标定不同，恢复时需还原）----
+            "hoop_box": [self.hoop_x1, self.hoop_y1, self.hoop_x2, self.hoop_y2],
             # ---- 进球状态机 ----
             "goals": list(self.goals),
             "last_goal_frame": self.last_goal_frame,
@@ -1013,6 +1060,14 @@ class GoalDetector:
         """从 get_state() 导出的字典恢复检测器动态状态。"""
         if not state:
             return
+        # ---- 恢复重锚定后的篮筐框：必须在解码 baseline ROI 之前更新几何，
+        # 否则旧坐标裁出的 ROI 与新篮筐位置不匹配 ----
+        hb = state.get("hoop_box")
+        if hb is not None and len(hb) == 4:
+            try:
+                self._apply_hoop_box(hb)
+            except (TypeError, ValueError):
+                pass
         # ---- 进球状态机 ----
         self.goals = list(state.get("goals", []))
         self.last_goal_frame = int(state.get("last_goal_frame", -1))

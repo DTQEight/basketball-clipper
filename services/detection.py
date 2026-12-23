@@ -29,6 +29,7 @@ from . import state
 from . import video_utils
 from . import goal_verifier
 from . import thumbnails
+from . import hoop_locator
 from video_io import get_video_info, read_frame, VideoReader
 from app import get_ball_model, get_device, get_ball_class_ids
 from tracker import GoalDetector, STATIC_BALL_SEC
@@ -179,6 +180,54 @@ def reset_hoop():
     state.calib["baseline_frame"] = None
     state.calib["baseline_idx"] = -1
     return "已重置，请重新框选篮筐+篮网"
+
+
+def auto_calibrate_hoop(video_path=None, start_frame=None):
+    """用 hoop 检测模型自动标定当前视频的篮筐与基准帧。
+
+    返回 (叠加框预览帧 RGB 或 None, 状态文本)。
+    """
+    vp = video_path or state.video_state.get("path")
+    if not vp:
+        return None, "请先加载视频"
+    if not os.path.isfile(vp):
+        return None, "视频文件不存在"
+    cur = state.video_state.get("path")
+    if video_path and cur and cur != video_path:
+        return None, "视频已切换，本次自动标定未生效"
+    device = get_device()
+    if device == "cpu":
+        return None, "未检测到可用 CUDA，无法自动标定"
+    total = int(state.video_state.get("total") or 0)
+    fps = float(state.video_state.get("fps") or 30.0)
+    if total <= 0 or fps <= 0:
+        try:
+            info = get_video_info(vp)
+            total, fps = int(info["total"]), float(info["fps"])
+        except Exception as e:
+            return None, f"读取视频信息失败: {e}"
+    sf = int(start_frame) if start_frame is not None else 0
+    located = hoop_locator.auto_locate_hoop(
+        vp, start_frame=sf, end_frame=total, fps=fps, total=total,
+        device=device, conf=hoop_locator.AUTO_HOOP_CONF)
+    if not located:
+        return None, "未检测到篮筐，请手动点「框选篮筐」拖框标定"
+    hoop_box = tuple(int(v) for v in located["hoop"])
+    base_idx = int(located["baseline_idx"])
+    frame = read_frame(vp, base_idx, total=total, fps=fps)
+    if frame is None:
+        return None, f"读取基准帧失败（帧 {base_idx}）"
+    if state.video_state.get("path") != vp:
+        return None, "视频已切换，本次自动标定未生效"
+    state.calib["hoop"] = hoop_box
+    state.calib["baseline_frame"] = frame
+    state.calib["baseline_idx"] = base_idx
+    state.calib["clicks"] = []
+    out = _draw_calib_overlay(frame, state.calib["hoop"], [])
+    status = (f"自动标定完成：篮筐 ({hoop_box[0]},{hoop_box[1]})-"
+              f"({hoop_box[2]},{hoop_box[3]}) | 基准帧 {base_idx} | "
+              f"命中 {located.get('hits', 0)} 帧")
+    return cv2.cvtColor(out, cv2.COLOR_BGR2RGB), status
 
 
 # ============ 预览片段生成 ============
@@ -1003,7 +1052,7 @@ def run_detect(start_frame, end_frame, ball_conf, min_gap_sec,
                diff_threshold=15, min_circularity=0.35, min_in_hoop_frames=2,
                min_blob_area=30, search_margin=80, progress_callback=None,
                auto_threshold=True, yolo_step=2, skip_yolo_no_motion=False,
-               task_token=0):
+               task_token=0, auto_hoop=True):
     """运行进球检测。返回 (结果文本, 是否成功)。
 
     task_token: UI 侧 try_acquire_task 返回的 token。
@@ -1042,18 +1091,9 @@ def run_detect(start_frame, end_frame, ball_conf, min_gap_sec,
                          f"baseline_idx={_rec['baseline_idx']}（无需重新画框）")
             else:
                 log.warning(f"[CALIB] 断点有标定但基准帧读取失败，退回要求手动标定")
-    if state.calib["hoop"] is None:
-        _release_lock()
-        return "❌ 请先点击画面框住篮筐+篮网（2 个点）", False
-    if state.calib["baseline_frame"] is None:
-        _release_lock()
-        return "❌ 基准帧差法需要基准帧，请重新标定", False
     # 不做 CPU 降级：无 CUDA 时直接拒绝检测（CPU 推理慢约 10 倍，
     # 静默降级会让用户误以为服务正常而空等数小时）
     _device = get_device()
-    if _device == "cpu":
-        _release_lock()
-        return "❌ 未检测到可用 CUDA，请检查显卡驱动/CUDA 环境后重启服务（不支持 CPU 推理）", False
 
     def _report(pct, msg):
         if progress_callback:
@@ -1061,6 +1101,51 @@ def run_detect(start_frame, end_frame, ball_conf, min_gap_sec,
                 progress_callback(pct, msg)
             except Exception:
                 pass
+
+    # ===== 自动标定：没有手动框选时用 hoop 模型开局锁定篮筐 =====
+    # 只在没有手动标定/断点标定时触发；失败则保留原有手动标定提示。
+    if auto_hoop and state.calib["hoop"] is None and _device != "cpu":
+        _report(4, '自动检测篮筐位置...')
+        _a_fps = state.video_state.get("fps") or 30.0
+        _a_total = state.video_state.get("total") or 0
+        try:
+            _located = hoop_locator.auto_locate_hoop(
+                state.video_state["path"],
+                start_frame=int(start_frame or 0),
+                end_frame=_a_total or None,
+                fps=_a_fps, total=_a_total,
+                device=_device, conf=hoop_locator.AUTO_HOOP_CONF)
+        except Exception as _e:
+            log.warning(f"[CALIB] 自动标定异常（回退手动标定）: {_e}")
+            _located = None
+        if _located:
+            _auto_hoop = tuple(int(v) for v in _located["hoop"])
+            _auto_base_idx = int(_located["baseline_idx"])
+            try:
+                _auto_base_frame = read_frame(
+                    state.video_state["path"], _auto_base_idx,
+                    total=_a_total or None, fps=_a_fps)
+            except Exception as _e:
+                log.warning(f"[CALIB] 自动标定基准帧读取失败: {_e}")
+                _auto_base_frame = None
+            if _auto_base_frame is not None:
+                state.calib["hoop"] = _auto_hoop
+                state.calib["baseline_idx"] = _auto_base_idx
+                state.calib["baseline_frame"] = _auto_base_frame
+                state.calib["clicks"] = []
+                log.info(f"[CALIB] 自动标定成功: hoop={list(_auto_hoop)} "
+                         f"baseline_idx={_auto_base_idx} "
+                         f"hits={_located.get('hits')} conf={_located.get('confidence')}")
+
+    if state.calib["hoop"] is None:
+        _release_lock()
+        return "❌ 未检测到篮筐，请先点击画面框住篮筐+篮网（2 个点）", False
+    if state.calib["baseline_frame"] is None:
+        _release_lock()
+        return "❌ 基准帧差法需要基准帧，请重新标定", False
+    if _device == "cpu":
+        _release_lock()
+        return "❌ 未检测到可用 CUDA，请检查显卡驱动/CUDA 环境后重启服务（不支持 CPU 推理）", False
 
     hoop = state.calib["hoop"]
     fps = state.video_state["fps"]
@@ -1444,11 +1529,58 @@ def run_detect(start_frame, end_frame, ball_conf, min_gap_sec,
         _stat_yolo_called = 0
         _stat_yolo_skipped = 0
         _stat_yolo_failed = 0   # YOLO 推理异常次数（如驱动升级后 CUDA 上下文失效）
+        # 镜头漂移跟踪：每 ~1s 抽一帧跑 hoop 模型；模型懒加载（零帧/提前取消不加载）
+        _hoop_check_step = max(1, int(round(fps * hoop_locator.HOOP_CHECK_SEC)))
+        _hoop_model = None
+        _hoop_model_checked = False
+        _hoop_tracker = None
+        _hoop_segments = []
         try:
             for fidx, frame in reader.iter_frames(start=start, end=end, batch=1):
                 if state.cancel_event.is_set():
                     _cancelled_in_loop = True  # 主循环未跑完即取消
                     break
+                # ===== 篮筐漂移检查：周期性检测 hoop，确认移动后重锚定 =====
+                _hoop_paused = False
+                if auto_hoop and (processed % _hoop_check_step == 0):
+                    if not _hoop_model_checked:
+                        _hoop_model_checked = True
+                        _hoop_model, _hoop_weights = hoop_locator.get_hoop_model()
+                        if _hoop_model is not None:
+                            _hoop_tracker = hoop_locator.HoopTracker(
+                                (detector.hoop_x1, detector.hoop_y1,
+                                 detector.hoop_x2, detector.hoop_y2))
+                            log.info(f"[HOOP] 镜头漂移跟踪已启用 ({_hoop_weights})")
+                        else:
+                            log.info("[HOOP] 未找到 hoop 模型，跳过镜头漂移跟踪")
+                    if _hoop_tracker is not None:
+                        _hdet = hoop_locator.detect_hoop(
+                            _hoop_model, frame,
+                            conf=hoop_locator.AUTO_HOOP_CONF, device=_device)
+                        _hevt = _hoop_tracker.feed(
+                            _hdet[0] if _hdet else None, fidx)
+                        if _hevt is not None:
+                            if _hevt.action == "reanchor":
+                                detector.reanchor(_hevt.box, frame=frame,
+                                                  frame_idx=fidx)
+                                _last_ball = None
+                                _hoop_segments.append({
+                                    "frame": int(fidx),
+                                    "sec": round(fidx / max(fps, 1), 2),
+                                    "hoop": list(_hevt.box),
+                                    "previous": list(_hevt.previous or []),
+                                })
+                                log.info(
+                                    f"[HOOP] 镜头移动已确认，重设篮筐 "
+                                    f"{list(_hevt.previous or [])} -> "
+                                    f"{list(_hevt.box)} @帧{fidx} "
+                                    f"({fidx / max(fps, 1):.1f}s)")
+                            elif _hevt.action == "pending":
+                                log.info(f"[HOOP] 检测到篮筐位置变化，等待画面稳定... @帧{fidx}")
+                            elif _hevt.action == "resume":
+                                log.info(f"[HOOP] 画面未移动/已恢复，继续检测 @帧{fidx}")
+                    _hoop_paused = bool(_hoop_tracker is not None
+                                        and _hoop_tracker.pending)
                 ball_pos = None
                 ball_frame = None    # ball_pos 对应的真实检测帧号
                 need_yolo = False
@@ -1463,7 +1595,8 @@ def run_detect(start_frame, end_frame, ball_conf, min_gap_sec,
                 # 续跑相位确实会相对从头跑错开 (start % _yolo_step)，但断点按 300 帧
                 # 节流保存、线上 _yolo_step ∈ {2,3} 都整除 300，相位实际仍对齐；
                 # 只有"取消时保存"的断点会错开，属边缘场景。**覆盖率优先**。
-                need_yolo = ((processed % _yolo_step) == 0)
+                need_yolo = ((not _hoop_paused)
+                             and (processed % _yolo_step) == 0)
                 # ROI 每帧至多算一次：条件跳过判定与 feed 共用
                 # （旧实现 has_motion_near_hoop 与 feed 内部各算一次，~1-2ms/帧纯浪费）
                 _pending_roi = detector.compute_roi(frame) if (need_yolo and skip_yolo_no_motion) else None
@@ -1518,14 +1651,18 @@ def run_detect(start_frame, end_frame, ball_conf, min_gap_sec,
                     # 帧号用原始检测帧号（位置是 1-2 帧前的，不能用当前帧号）
                     if _last_ball is not None:
                         ball_frame, ball_pos = _last_ball
-                detector.feed(ball_pos, fidx, fps, frame=frame,
-                              ball_frame=ball_frame, frame_roi=_pending_roi)
-                # 新确认的进球 → 交给实时切片线程（只取增量，O(新增)）
-                _ng = len(detector.goals)
-                if _ng > _inc_seen:
-                    for _g in detector.goals[_inc_seen:]:
-                        _inc_q.put(_g)
-                    _inc_seen = _ng
+                if _hoop_paused:
+                    # 镜头平移过渡/等待确认：跳过 feed，避免旧筐位产生假候选
+                    _last_ball = None
+                else:
+                    detector.feed(ball_pos, fidx, fps, frame=frame,
+                                  ball_frame=ball_frame, frame_roi=_pending_roi)
+                    # 新确认的进球 → 交给实时切片线程（只取增量，O(新增)）
+                    _ng = len(detector.goals)
+                    if _ng > _inc_seen:
+                        for _g in detector.goals[_inc_seen:]:
+                            _inc_q.put(_g)
+                        _inc_seen = _ng
                 processed += 1
                 # 该帧已完整 feed：恢复点 = 下一帧（存 fidx 会让恢复时重复 feed 此帧）
                 _resume_frame = fidx + 1
@@ -1546,7 +1683,9 @@ def run_detect(start_frame, end_frame, ball_conf, min_gap_sec,
                 # 每 10 帧更新一次进度
                 if processed % 10 == 0:
                     pct = 15 + 60 * (_done_before + processed) / _total_frames
-                    if need_yolo:
+                    if _hoop_paused:
+                        phase = '镜头'
+                    elif need_yolo:
                         phase = '检测'
                     elif _yolo_skipped:
                         phase = '跳过'
@@ -1643,6 +1782,8 @@ def run_detect(start_frame, end_frame, ball_conf, min_gap_sec,
                       f"保留断点并标注结果不完整")
 
         goals = sorted(detector.goals)
+        if _hoop_segments:
+            _sess["hoop_segments"] = list(_hoop_segments)
 
         # 分桶计时：_t1 之后的三段成本必须分开记。旧口径把「切片 + AI 复核 +
         # 收尾」合并成一个 preview 桶，导致 4~6 分钟的复核被读成「切片慢」
@@ -1796,6 +1937,9 @@ def run_detect(start_frame, end_frame, ball_conf, min_gap_sec,
         if goals:
             _timestamps_str = ", ".join(f"{g:.1f}s" for g in goals[:8]) + ("..." if len(goals) > 8 else "")
             log.info(f"                {_timestamps_str}")
+        if _hoop_segments:
+            log.info(f"  Hoop drift  : {len(_hoop_segments)} 次自动重标定  |  "
+                     + ", ".join(f"{s['sec']:.1f}s->{s['hoop']}" for s in _hoop_segments))
         if skip_yolo_no_motion:
             _yolo_total_scheduled = _stat_yolo_called + _stat_yolo_skipped
             _skip_rate = _stat_yolo_skipped / max(_yolo_total_scheduled, 1) * 100
@@ -1830,6 +1974,9 @@ def run_detect(start_frame, end_frame, ball_conf, min_gap_sec,
                   f"YOLO确认: {d['yolo_confirmed']}/{total_yolo} ({confirm_rate:.0f}%)")
         if _calib_from_cp:
             status += "\nℹ 篮筐标定取自未完成的断点（本次未重新画框）"
+        if _hoop_segments:
+            status += (f"\nℹ 检测到镜头移动，已自动重设篮筐位置 "
+                       f"{len(_hoop_segments)} 次")
         if _missing_previews > 0:
             status += f"\n⚠ {_missing_previews} 个进球的预览片段生成失败（集锦将缺少这些球）"
         if _partial_decode:
@@ -3493,7 +3640,8 @@ def run_batch_detect(start_frame, end_frame, ball_conf, min_gap_sec,
                      diff_threshold=15, min_circularity=0.35, min_in_hoop_frames=2,
                      min_blob_area=30, search_margin=80, progress_callback=None,
                      auto_threshold=True, yolo_step=2, skip_yolo_no_motion=False,
-                     per_video_callback=None, task_token=0, video_paths=None):
+                     per_video_callback=None, task_token=0, video_paths=None,
+                     auto_hoop=True):
     """批量识别：遍历文件夹内全部视频逐个检测，每个视频独立写入历史。
 
     返回 (状态文本, 是否成功)。状态文本逐条列出每个视频的结果，
@@ -3510,7 +3658,7 @@ def run_batch_detect(start_frame, end_frame, ball_conf, min_gap_sec,
                                       diff_threshold, min_circularity, min_in_hoop_frames,
                                       min_blob_area, search_margin, progress_callback,
                                       auto_threshold, yolo_step, skip_yolo_no_motion,
-                                      per_video_callback, video_paths)
+                                      per_video_callback, video_paths, auto_hoop)
     finally:
         if task_token:
             state.release_task(task_token)
@@ -3520,7 +3668,7 @@ def _run_batch_detect_impl(start_frame, end_frame, ball_conf, min_gap_sec,
                            diff_threshold, min_circularity, min_in_hoop_frames,
                            min_blob_area, search_margin, progress_callback,
                            auto_threshold, yolo_step, skip_yolo_no_motion,
-                           per_video_callback, video_paths=None):
+                           per_video_callback, video_paths=None, auto_hoop=True):
     """run_batch_detect 的实际实现（锁由外层 wrapper 管理）。"""
     paths = list(video_paths) if video_paths is not None else list(state.batch_files)
     if not paths:
@@ -3563,17 +3711,41 @@ def _run_batch_detect_impl(start_frame, end_frame, ball_conf, min_gap_sec,
         name = os.path.basename(video_path)
         log.info(f"\n>>> [{i+1}/{n_total}] {name} <<<")
         state.batch_current_video = video_path  # 同步当前视频，供 run_detect 内写历史时查 batch_idx
-        if video_path not in state.batch_calibs:
-            lines.append(f"✗ {name}: 未标定，跳过")
-            log.info(f"    ↳ SKIP (未标定)")
-            continue
-        cal = state.batch_calibs[video_path]
         try:
             info = get_video_info(video_path)
         except Exception as e:
             lines.append(f"✗ {name}: 读取失败 ({e})")
             log.info(f"    ↳ READ FAIL: {e}")
             continue
+        if video_path not in state.batch_calibs:
+            # 批量里未标定的视频先尝试 hoop 模型自动标定；仍失败才跳过
+            _located = None
+            _bdev = get_device()
+            if auto_hoop and _bdev != "cpu":
+                try:
+                    _located = hoop_locator.auto_locate_hoop(
+                        video_path, start_frame=int(start_frame or 0),
+                        end_frame=info["total"], fps=info["fps"],
+                        total=info["total"], device=_bdev,
+                        conf=hoop_locator.AUTO_HOOP_CONF)
+                except Exception as e:
+                    log.warning(f"    ↳ AUTO CALIB FAIL: {e}")
+            if _located:
+                _bh = tuple(int(v) for v in _located["hoop"])
+                _bi = int(_located["baseline_idx"])
+                state.batch_calibs[video_path] = {
+                    "hoop": _bh, "baseline_idx": _bi}
+                try:
+                    state.upsert_batch_calib(video_path, _bh, _bi)
+                except Exception:
+                    pass
+                log.info(f"    ↳ 自动标定成功 hoop={list(_bh)} baseline_idx={_bi} "
+                         f"hits={_located.get('hits')} conf={_located.get('confidence')}")
+            else:
+                lines.append(f"✗ {name}: 未标定，跳过")
+                log.info(f"    ↳ SKIP (未标定)")
+                continue
+        cal = state.batch_calibs[video_path]
         state.video_state.update(path=video_path, total=info["total"], fps=info["fps"],
                                   codec=info["codec"], current_frame=0,
                                   width=info["width"], height=info["height"])

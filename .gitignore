@@ -61,6 +61,8 @@ training/backup/
 training/*.bak
 # YOLO 裁剪数据集（由 build_yolo_crop_dataset.py 生成，可重建）
 training/yolo_crop_data*/
+# 篮筐检测数据集（由 build_hoop_dataset.py 从历史标定生成，可重建）
+training/hoop_data*/
 
 # 缓存目录（项目根目录下的 cache/，内含 detection_history.json、preview 片段、输出缓存）
 cache/
