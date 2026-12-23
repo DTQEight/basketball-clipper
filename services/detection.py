@@ -594,7 +594,8 @@ def _restore_scores_from_snapshot(video_path, clips):
         return 0
 
 
-def _persist_marks(video_path, clips, write_manual=True, points_map=None):
+def _persist_marks(video_path, clips, write_manual=True, points_map=None,
+                   person_map=None):
     """把 clips 上的标记**按来源**落盘。
 
     人工 √/× → kept/deleted（训练集读它）；模型 √/× → auto_kept/auto_rejected。
@@ -620,19 +621,59 @@ def _persist_marks(video_path, clips, write_manual=True, points_map=None):
     manual_keep, manual_rej, auto_keep, auto_rej = _split_marks_by_source(clips)
     _scope = ([c["ts"] for c in clips if c.get("ts") is not None]
               if write_manual else None)
-    try:
-        return bool(state.update_history_labels(
-            video_path,
-            kept_ts_list=manual_keep if write_manual else None,
-            deleted_ts_list=manual_rej if write_manual else None,
-            auto_kept_ts_list=auto_keep,
-            auto_rejected_ts_list=auto_rej,
-            manual_scope=_scope,
-            points_map=points_map,
-        ))
-    except Exception as e:
-        log.warning(f"[MARKS] 标记落盘失败（不影响本次结果）: {e}")
+    # 人工点击时文件读写/替换偶尔会被其它进程瞬时占用：失败不是"成功但没保存"，
+    # 重试几次避免界面已改、磁盘仍停在旧值（检测途中历史尚未落盘，重试无意义）
+    retries = 1 if state.current_task() in ("detect", "batch") else 3
+    for attempt in range(retries):
+        try:
+            ok = bool(state.update_history_labels(
+                video_path,
+                kept_ts_list=manual_keep if write_manual else None,
+                deleted_ts_list=manual_rej if write_manual else None,
+                auto_kept_ts_list=auto_keep,
+                auto_rejected_ts_list=auto_rej,
+                manual_scope=_scope,
+                points_map=points_map,
+                person_map=person_map,
+            ))
+        except Exception as e:
+            ok = False
+            log.warning(f"[MARKS] 标记落盘失败（不影响本次结果）: {e}")
+        if ok:
+            return True
+        if attempt < retries - 1:
+            time.sleep(0.15 * (attempt + 1))
+    return False
+
+
+def _full_label_maps(clips):
+    """从当前 clips 提取完整 得分/人物 映射，用于整份快照同步（自愈）。"""
+    points_map = {}
+    person_map = {}
+    for c in clips or []:
+        ts = c.get("ts")
+        if ts is None:
+            continue
+        try:
+            pts = int(c.get("points") or 0)
+        except (TypeError, ValueError):
+            pts = 0
+        points_map[ts] = pts if 0 <= pts <= 3 else 0
+        person_map[ts] = str(c.get("person") or "").strip()
+    return points_map, person_map
+
+
+def persist_clips_snapshot(video_path, clips):
+    """把 clips 上当前完整的人工标记/得分/人物写回历史，返回是否成功。
+
+    写整份快照而不是单个时间戳：某次保存失败后，下一次任意操作或自动重试都会
+    把内存里漏掉的得分一并补写进磁盘，避免界面 22 分、磁盘只有 11 分。
+    """
+    if not video_path or not clips:
         return False
+    points_map, person_map = _full_label_maps(clips)
+    return _persist_marks(video_path, clips, write_manual=True,
+                          points_map=points_map, person_map=person_map)
 
 
 def _sync_marks(video_path, clips, write_manual=True):
@@ -2145,6 +2186,9 @@ def clip_action(action, idx, video_path=None, person=None, points=None,
     points: set_points 动作的得分（1/2/3；0/None = 清除）。设分即视为进球（√），
             与"球队/个人得分只统计 √ 片段"的口径一致。
     """
+    # 边跑边审：单视频检测与批量检测运行中，历史尚未落盘时先暂存标注，
+    # 由 run_detect 收尾 _flush_pending_labels 补写（批量两字共用同一暂存通道）。
+    _live_task = state.current_task() in ("detect", "batch")
     # ===== 选择数据源：快照模式 or 全局模式 =====
     if clips_override is not None:
         clips = clips_override
@@ -2188,17 +2232,22 @@ def clip_action(action, idx, video_path=None, person=None, points=None,
         # M9：落盘结果必须反馈给用户——内存已改、磁盘没写时若仍报"成功"，
         # 用户以为分类存下了，重启后才发现丢了（且忽略返回值时连日志都没有）
         try:
+            if _live_task:
+                _points_p, _persons_p = None, {ts: name}
+            else:
+                _points_p, _persons_p = _full_label_maps(clips)
             _ok_person = state.update_history_labels(
                 history_path or video_path or state.video_state["path"],
                 kept_ts_list=None, deleted_ts_list=None,
-                person_map={ts: name},
+                person_map=_persons_p, points_map=_points_p,
             )
         except Exception as e:
             _ok_person = False
             log.warning(f"[PERSON] 人物分类落盘异常: {e}")
-        if not _ok_person and state.current_task() == 'detect':
+        if _live_task:
             # 检测途中历史记录还没落盘（收尾才 add_history）：先暂存，
-            # 收尾 _flush_pending_labels 补写（P1 边跑边审）
+            # 收尾 _flush_pending_labels 补写（P1 边跑边审，批量同样适用）。
+            # 即使 _persist 命中上一轮旧历史也暂存，确保收尾的新记录不丢标注。
             state.queue_pending_label(
                 history_path or video_path or state.video_state["path"],
                 ts, person=name)
@@ -2212,7 +2261,7 @@ def clip_action(action, idx, video_path=None, person=None, points=None,
         shown = name if name else "已清除分类"
         msg = f"第 {idx+1} 个片段（{ts:.1f}s）→ {shown}"
         if not _ok_person:
-            msg += ("（检测中，收尾自动写入历史）" if state.current_task() == 'detect'
+            msg += ("（检测中，收尾自动写入历史）" if _live_task
                     else "（⚠ 未能写入历史，重启后会丢失）")
         return None, msg
     elif action == "set_points":
@@ -2232,9 +2281,14 @@ def clip_action(action, idx, video_path=None, person=None, points=None,
             clip["mark_source"] = "manual"
         kept.clear()
         kept.update(i for i, c in enumerate(clips) if c.get("mark") == "keep")
+        if _live_task:
+            _points_p, _persons_p = {ts: pts}, None
+        else:
+            _points_p, _persons_p = _full_label_maps(clips)
         _saved = _persist_marks(history_path or video_path or state.video_state["path"],
-                                clips, points_map={ts: pts})
-        if not _saved and state.current_task() == 'detect':
+                                clips, points_map=_points_p,
+                                person_map=_persons_p)
+        if _live_task:
             # 检测途中历史未落盘：暂存得分（含顺带的 √），收尾补写
             state.queue_pending_label(
                 history_path or video_path or state.video_state["path"],
@@ -2242,7 +2296,7 @@ def clip_action(action, idx, video_path=None, person=None, points=None,
         shown = f'{pts} 分' if pts else '已清除得分'
         msg = f'第 {idx+1} 个片段（{ts:.1f}s）→ {shown}'
         if not _saved:
-            msg += ('（检测中，收尾自动写入历史）' if state.current_task() == 'detect'
+            msg += ('（检测中，收尾自动写入历史）' if _live_task
                     else '（⚠ 未能写入历史，重启后会丢失）')
         return None, msg
     elif action in ("mark_keep", "mark_reject"):
@@ -2264,8 +2318,14 @@ def clip_action(action, idx, video_path=None, person=None, points=None,
         kept.clear()
         kept.update(i for i, c in enumerate(clips) if c.get("mark") == "keep")
         # 标签飞轮：按来源分流落盘（与 _sync_marks 同一个出口，见 _persist_marks）
-        _saved = _persist_marks(history_path or video_path or state.video_state["path"], clips)
-        if not _saved and state.current_task() == 'detect':
+        if _live_task:
+            _points_p, _persons_p = None, None
+        else:
+            _points_p, _persons_p = _full_label_maps(clips)
+        _saved = _persist_marks(history_path or video_path or state.video_state["path"],
+                                clips, points_map=_points_p,
+                                person_map=_persons_p)
+        if _live_task:
             # 检测途中历史未落盘（收尾才 add_history）：暂存这次点击，收尾补写。
             # 暂存的是"点击后的值"，连点取消（mark=None）也照样记，收尾才能把
             # 范围里的旧值清掉（manual_scope 内以暂存值为准）
@@ -2279,7 +2339,7 @@ def clip_action(action, idx, video_path=None, person=None, points=None,
         msg = (f"第 {idx+1} 个片段（{ts:.1f}s）{sym} | "
                f"√ {n_keep} · × {n_reject} · 待标 {len(clips) - n_keep - n_reject}")
         if not _saved:
-            msg += (' | 检测中，收尾自动写入历史' if state.current_task() == 'detect'
+            msg += (' | 检测中，收尾自动写入历史' if _live_task
                     else " | ⚠ 标签未能写入历史，重启后会丢失")
         return None, msg
     return None, ""

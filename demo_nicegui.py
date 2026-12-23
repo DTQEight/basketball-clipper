@@ -591,7 +591,7 @@ def main_page():
                             'color: var(--text-secondary)')
                         # P1 边跑边审提示：首个实时片段落盘后出现，点击直达结果页
                         live_hint_btn = ui.button(
-                            '', on_click=lambda: _open_result_pane()).props(
+                            '', on_click=lambda: _open_live_result_pane()).props(
                             'flat dense no-caps').classes('hidden').style(
                             'color: var(--accent); border: 1px solid var(--accent-border); '
                             'background: var(--accent-weak); border-radius: var(--radius); '
@@ -940,6 +940,14 @@ def main_page():
     # P1 实时出片：记录上次渲染时的片段数，检测中数量变化才重建列表
     _live_clip_n = {"n": 0}
     _live_first = {"active": False, "notified": False, "hint": ""}
+    # 批量边跑边审：跟踪当前正在识别的视频与片段数，切视频/新增片段时同步卡片
+    _live_batch = {"active": False, "video": None, "n": -1,
+                   "notified": False, "hint": ""}
+
+    def _is_live_review():
+        """当前是否处于允许边跑边审的实时识别任务（单视频或批量）。"""
+        return (state.live_progress.get("detect") is not None
+                or state.live_progress.get("batch") is not None)
     # 结果播放器当前已加载的片段路径：同路径再次点击时不再 set_source
     # （每次换源都要注销旧媒体路由、销毁并重建浏览器解码管线，连续审核尤卡）
     _result_src = {"path": None}
@@ -966,6 +974,14 @@ def main_page():
         才能在无已加载源时自动起播该行（顺序反过来会因选中行还是空而不起播）。"""
         _refresh_result_cards()
         _show_right_pane('result')
+
+    def _open_live_result_pane():
+        """进度页「已实时生成 N 个片段」入口：若正看已完成快照，切回当前识别视频。"""
+        if _is_live_review():
+            _cards_video["path"] = None
+            _list_sel["idx"] = None
+            _reset_list_filter()
+        _open_result_pane()
 
     def _reset_highlights_view():
         """切场次/重跑识别后旧集锦已不属于当前结果：暂停清源并隐藏「集锦」页签。"""
@@ -1472,6 +1488,17 @@ def main_page():
         # ===== 流水线模式：批量识别运行中 =====
         # 点已完成视频 → 只切换卡片到该视频快照（纯展示，不动全局 state/标定，不打断后台检测）
         if state.current_task() == 'batch':
+            if path and path == state.batch_current_video:
+                # 正在识别的当前视频：回到实时全局视图（_cards_video 为 None），
+                # 跟随实时切片增量刷新，可直接预览/标注（边跑边审）
+                _sync_batch_sel(path)
+                _cards_video["path"] = None
+                _list_sel["idx"] = None
+                _reset_list_filter()
+                _refresh_result_cards()
+                _sync_after_view_switch()
+                _set_status(f'查看当前识别: {os.path.basename(path)} | 后台检测继续', 'info')
+                return
             if path and path in state.batch_results:
                 _sync_batch_sel(path)
                 _cards_video["path"] = path
@@ -1482,7 +1509,7 @@ def main_page():
                 _set_status(f'查看: {os.path.basename(path)} | '
                             f'{len(state.batch_results[path]["goals"])} 个进球 | 后台检测继续', 'info')
                 return
-            _set_status('批量识别进行中，仅可点击「☑已完成」的视频查看结果', 'err')
+            _set_status('批量识别进行中，仅可查看当前识别中或「☑已完成」的视频', 'err')
             return
         if _refuse_if_busy():
             return
@@ -1592,7 +1619,18 @@ def main_page():
         state.cancel_event.clear()
         _START_STAMP["batch"] = time.time()  # 双击去抖基准
         _CANCEL_REQ["batch"] = False  # 新一轮启动：清掉上一轮残留的取消标记
+        # 进入新一轮批量：回到实时结果视图（不残留上一轮快照选中），
+        # 清空当前显示别名，等后台逐场 activate_session 接管
+        _cards_video["path"] = None
+        _list_sel["idx"] = None
+        _reset_list_filter()
         _reset_highlights_view()  # 旧结果对应的集锦失效
+        state.activate_session(None)
+        _live_batch.update(active=True, video=None, n=-1,
+                           notified=False, hint="")
+        live_hint_btn.classes(add='hidden')
+        _refresh_result_cards()
+        _sync_after_view_switch()
         batch_progress_strip.classes(remove='hidden')  # 显示常驻迷你进度条
         batch_mini_bar.set_value(0)
         batch_mini_text.set_text('后台识别中')
@@ -1670,6 +1708,9 @@ def main_page():
         batch_run_btn.set_text('批量识别')
         batch_run_btn.enable()
         batch_progress_strip.classes(add='hidden')  # 批量结束，隐藏迷你进度条
+        _live_batch.update(active=False, video=None, n=-1,
+                           notified=False, hint="")
+        live_hint_btn.classes(add='hidden')
         state.clear_live('batch')
         # 用户若正停在「结果片段」审核已完成的快照，收尾不要把他顶回预览页
         if _right_pane["mode"] not in ('result', 'highlights'):
@@ -1993,10 +2034,10 @@ def main_page():
         if idx is None:
             return
         # 全局模式下有任务运行时拒绝（与 √/× 标记同一规则：避免与检测线程竞态）
-        # 例外：检测进行中允许分类（P1 边跑边审，标注收尾补写历史）
-        if (_cards_video["path"] is None and _refuse_if_busy()
-                and state.live_progress.get("detect") is None):
-            return
+        # 例外：单视频/批量检测进行中允许分类（P1 边跑边审，标注收尾补写历史）
+        if _cards_video["path"] is None:
+            if not _is_live_review() and _refuse_if_busy():
+                return
         vp = _cards_video["path"]  # 取值在 await 之前：后续状态变化不应改变本次操作对象
         clips = _cards_clips()
         if not isinstance(idx, int) or not (0 <= idx < len(clips)):
@@ -2011,6 +2052,11 @@ def main_page():
             clips_override=clips, history_path=history_path)
         if _active_view_key() != view_key:
             return
+        if _save_failed(status):
+            if await _sync_labels_with_retry(history_path, clips, view_key):
+                status = f"人物分类已保存：{name or '已清除分类'}（已自动补写）"
+            else:
+                ui.notify('人物分类未能写入历史，请勿刷新页面后重试', type='negative')
         # 有筛选/搜索时可见性可能变化，退回整表重建保证显示正确；
         # 否则只改本行 chip（整表重建是"选人物卡一下"的主因）
         if _list_filter.get("mode") not in (None, 'all') or (_list_filter.get("q") or ''):
@@ -2713,8 +2759,13 @@ def main_page():
         except Exception:
             pass
 
+    def _save_failed(message):
+        text = message or ''
+        return ('⚠' in text or '失败' in text or '❌' in text
+                or '未能写入历史' in text)
+
     def _review_saved(message):
-        failed = ('⚠' in (message or '') or '失败' in (message or '') or '❌' in (message or ''))
+        failed = _save_failed(message)
         _review_save.update(busy=False, text='保存失败 · 请重试' if failed else '已保存', error=failed)
         try:
             save_label.set_text(_review_save['text'])
@@ -2722,6 +2773,22 @@ def main_page():
                                remove='save-pending save-ok save-error')
         except Exception:
             pass
+
+    async def _sync_labels_with_retry(history_path, clips, view_key):
+        """落盘失败后的补偿：把内存 clips 的完整标注写回历史，避免界面与磁盘不一致。"""
+        from nicegui import run
+        for delay in (0.15, 0.35, 0.7):
+            await asyncio.sleep(delay)
+            if _active_view_key() != view_key:
+                return False
+            try:
+                ok = await run.io_bound(detection.persist_clips_snapshot,
+                                        history_path, clips)
+            except Exception:
+                ok = False
+            if ok:
+                return True
+        return False
 
     def _sync_inspector():
         idx = _list_sel.get('idx')
@@ -3046,11 +3113,11 @@ def main_page():
     async def _on_preview_clip(idx):
         # 全局模式下有任务运行时拒绝：检测线程可能正在 clear/extend clips，
         # 与本地取片段的时机竞态（快照模式只读快照，安全）。
-        # 例外：检测进行中允许播放——P1 实时出片时片段列表只追加不重建，
+        # 例外：单视频/批量检测进行中允许播放——P1 实时出片时片段列表只追加不重建，
         # 已落盘的片段可以安全预览（否则「边跑边审」根本点不开）
-        if (_cards_video["path"] is None and _refuse_if_busy()
-                and state.live_progress.get("detect") is None):
-            return
+        if _cards_video["path"] is None:
+            if not _is_live_review() and _refuse_if_busy():
+                return
         vp = _cards_video["path"]
         _clips = _cards_clips()
         if not isinstance(idx, int) or not (0 <= idx < len(_clips)):
@@ -3147,11 +3214,12 @@ def main_page():
 
     async def _on_mark_clip(idx, action):
         # 快照模式随时可标（只改快照 dict）；全局模式有任务运行时拒绝（会与检测线程冲突）
-        # 例外：检测进行中照样可标（P1 边跑边审）——片段列表只追加不重建，标注先落内存，
-        # 历史在收尾时由 detection._flush_pending_labels 补写；批量/加载/集锦仍拒绝。
-        if (_cards_video["path"] is None and _refuse_if_busy()
-                and state.live_progress.get("detect") is None):
-            return
+        # 例外：单视频/批量检测进行中照样可标（P1 边跑边审）——片段列表只追加不重建，
+        # 标注先落内存，历史在收尾时由 detection._flush_pending_labels 补写；
+        # 加载/集锦仍拒绝。
+        if _cards_video["path"] is None:
+            if not _is_live_review() and _refuse_if_busy():
+                return
         vp = _cards_video["path"]  # 取值在 await 之前：本次操作对象不该被后续状态变化改掉
         _clips = _cards_clips()
         if not isinstance(idx, int) or not (0 <= idx < len(_clips)):
@@ -3172,6 +3240,11 @@ def main_page():
         # 多标签间还被 _history_io_lock 串行化）——留在事件循环里会让所有页面卡顿
         _, status = await run.io_bound(detection.clip_action, action, idx, video_path=vp,
                                        clips_override=_clips, history_path=history_path)
+        _save_ok = not _save_failed(status)
+        if not _save_ok:
+            _save_ok = await _sync_labels_with_retry(history_path, _clips, view_key)
+            if _save_ok:
+                status = status.split('（')[0] + '（已自动重试保存）'
         if _active_view_key() != view_key:
             return
         # 落盘返回后按真实值对齐（越界/异常/被拒时把乐观样式改回来）
@@ -3193,7 +3266,9 @@ def main_page():
         _set_status(status, 'info')
         _review_saved(status)
         # 打标是操作确认类反馈：再给一个短 toast，底栏文字不抢眼
-        _ok = not (status.startswith('❌') or '失败' in status)
+        _ok = _save_ok
+        if not _ok:
+            ui.notify('标记未能写入历史，请勿刷新页面；再点一次或可自动补写', type='negative')
         _toast(status, 'ok' if _ok else 'err')
         # 误报落盘后自动跳下一条（人工审核的主流节奏：连续判 ×）。
         # 目标按"被点的那一行之后"算，而不是当前选中项——待审筛选下这一行
@@ -3205,9 +3280,9 @@ def main_page():
 
     async def _on_set_points(idx, pts):
         """人工给该球打 1/2/3 分（0 = 清除）。设分即记为 √，统计按 √ 片段求和。"""
-        if (_cards_video["path"] is None and _refuse_if_busy()
-                and state.live_progress.get("detect") is None):
-            return
+        if _cards_video["path"] is None:
+            if not _is_live_review() and _refuse_if_busy():
+                return
         vp = _cards_video["path"]
         _clips = _cards_clips()
         if not isinstance(idx, int) or not (0 <= idx < len(_clips)):
@@ -3229,13 +3304,22 @@ def main_page():
         _, status = await run.io_bound(
             detection.clip_action, "set_points", idx, video_path=vp, points=pts,
             clips_override=_clips, history_path=history_path)
+        _save_ok = not _save_failed(status)
+        if not _save_ok:
+            _save_ok = await _sync_labels_with_retry(history_path, _clips, view_key)
+            if _save_ok:
+                _ts = _clips[idx].get('ts') or 0
+                status = (f"第 {idx+1} 个片段（{_ts:.1f}s）→ "
+                          f"{str(pts) + ' 分' if pts else '已清除得分'}（已自动补写）")
         if _active_view_key() != view_key:
             return
         _set_status(status, 'info')
         _review_saved(status)
+        if not _save_ok:
+            ui.notify('得分未能写入历史，请勿刷新页面；再点一次该球会自动补写', type='negative')
         # 打分即视为进球 → 紧接着弹人物归属，省掉「再点一次选择人物」。
-        # 只在落盘成功且确实记了分时弹（清除得分不弹），刚点完的 idx 直接复用
-        if pts and not (status.startswith('❌') or '失败' in status):
+        # 只在确实记了分时弹（清除得分不弹），刚点完的 idx 直接复用
+        if pts:
             _on_person_clip(idx)
 
     async def _on_highlights():
@@ -3708,12 +3792,70 @@ def main_page():
                 progress_text.set_text(b["msg"])
                 progress_detail.set_text(b["msg"])
                 result_status.set_text(f'{b["pct"]:.0f}% · {b["msg"]}')
+                # ===== 批量边跑边审：当前识别视频的实时片段同步到结果页 =====
+                # 只有后台已经把全局显示别名绑到"当前识别视频"的场次时才同步，
+                # 避免批量换场间隙把上一场片段显示到下一场标题下。
+                _act_v = state.batch_current_video
+                _act_sess = (state.session_for(_act_v, create=False)
+                             if _act_v else None)
+                _act_on = bool(_act_sess) and (state.last_goal_clips is _act_sess["clips"])
+                if _act_on:
+                    _n_live = len(state.last_goal_clips)
+                    if _cards_video["path"] is None:
+                        if _live_batch["video"] != _act_v:
+                            # 切到下一场：列表/筛选/播放器同步换场
+                            _live_batch.update(video=_act_v, n=_n_live,
+                                               notified=False, hint="")
+                            _list_sel["idx"] = None
+                            _reset_list_filter()
+                            _refresh_result_cards()
+                            _sync_after_view_switch()
+                        elif _n_live != _live_batch["n"]:
+                            _live_batch["n"] = _n_live
+                            if _right_pane["mode"] == 'result':
+                                _refresh_result_cards()
+                                _live_paths = {c.get("path") for c in state.last_goal_clips}
+                                if _result_src["path"] not in _live_paths:
+                                    _result_src["path"] = None
+                                    try:
+                                        result_video_el.run_method('pause')
+                                    except Exception:
+                                        pass
+                                    try:
+                                        result_video_el.set_source('')
+                                    except Exception:
+                                        pass
+                                    _live_sel = _list_sel.get("idx")
+                                    if _live_sel is not None:
+                                        ui.timer(0, lambda _i=_live_sel: _on_preview_clip(_i),
+                                                 once=True)
+                    # 进度面板里的可点击入口（即使正在看已完成快照也显示实时数量）
+                    _hint = (f'已实时生成 {_n_live} 个片段 · 点击审核 →'
+                             if _n_live > 0 else '')
+                    if _live_batch["hint"] != _hint:
+                        _live_batch["hint"] = _hint
+                        if _hint:
+                            live_hint_btn.set_text(_hint)
+                            live_hint_btn.classes(remove='hidden')
+                        else:
+                            live_hint_btn.classes(add='hidden')
+                    if _n_live > 0 and not _live_batch["notified"]:
+                        _live_batch["notified"] = True
+                        ui.notify('首个片段已生成，可开始边跑边审', type='positive',
+                                  position='top', timeout=2400)
+                elif _live_batch["hint"]:
+                    _live_batch["hint"] = ""
+                    live_hint_btn.classes(add='hidden')
             else:
                 _CANCEL_REQ["batch"] = False
                 if batch_run_btn.text != '批量识别':
                     batch_run_btn.set_text('批量识别')
                     batch_run_btn.enable()
                 batch_progress_strip.classes(add='hidden')
+                if _live_batch["active"] or _live_batch["hint"]:
+                    _live_batch.update(active=False, video=None, n=-1,
+                                       notified=False, hint="")
+                    live_hint_btn.classes(add='hidden')
             h = state.live_progress["hl"]
             if h is not None:
                 if h.get("mini"):
