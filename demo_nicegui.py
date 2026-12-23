@@ -3357,8 +3357,9 @@ def main_page():
         # 目标按"被点的那一行之后"算，而不是当前选中项——待审筛选下这一行
         # 已被删掉、选中项被清空，用选中项会跳到第二条
         if _ok and action == 'mark_reject':
-            if await _maybe_auto_advance_video(vp):
-                return
+            # 保留原有节奏：人工判误报后自动跳下一条可见片段。
+            # 视频级自动切换（得分+人物两个条件满足）独立在其他保存动作里判断，
+            # 不再抢占这里的“打叉→下一条”。
             _nxt = _next_visible_after(idx)
             if _nxt is not None:
                 asyncio.create_task(_on_preview_clip(_nxt))
