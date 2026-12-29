@@ -431,7 +431,7 @@ def main_page():
                 calib_toggle = ui.button(
                     '框选篮筐', icon='crop_free',
                     on_click=lambda: _toggle_calib()).props('flat dense no-caps')
-                ui.button(
+                auto_calib_btn = ui.button(
                     '自动标定', icon='auto_awesome',
                     on_click=lambda: _on_auto_calib()).props('flat dense no-caps')
                 calib_dock_hint = ui.label('').classes('calib-dock-hint')
@@ -1842,28 +1842,68 @@ def main_page():
             _sync_calib_dock()
 
 
+    _auto_calib_busy = {"on": False}
+
     async def _on_auto_calib():
         """用 hoop 模型自动检测篮筐并填充标定（失败时可继续手动框选）。"""
+        if _auto_calib_busy["on"]:
+            return
         if state.current_task() in ('detect', 'batch'):
-            calib_status.set_text('识别/切片进行中，暂不能标定')
+            msg = '识别/切片进行中，暂不能标定'
+            calib_status.set_text(msg)
+            calib_dock_hint.set_text(msg)
+            ui.notify(msg, type='warning', position='top')
             return
         vp = state.video_state.get('path')
         if not vp:
-            calib_status.set_text('请先加载视频')
+            msg = '请先加载视频'
+            calib_status.set_text(msg)
+            ui.notify(msg, type='warning', position='top')
             return
+        _auto_calib_busy["on"] = True
         _set_calib_mode(False)
+        started_msg = '正在自动检测篮筐，首次加载模型约需几秒…'
         calib_status.set_text('正在自动检测篮筐...')
+        calib_dock_hint.set_text(started_msg)
+        try:
+            auto_calib_btn.set_text('检测篮筐中…')
+            auto_calib_btn.disable()
+        except Exception:
+            pass
+        ui.notify(started_msg, type='info', position='top', timeout=1800)
         from nicegui import run
         try:
-            frame, status = await run.io_bound(detection.auto_calibrate_hoop, vp)
-        except Exception as e:
-            calib_status.set_text(f'自动标定失败: {e}')
-            return
-        calib_status.set_text(status)
-        if frame is not None and state.video_state.get('path') == vp:
-            preview_image.set_source(video_utils.frame_to_base64(frame))
-            _set_calib_mode(False)
-            _sync_calib_dock()
+            try:
+                frame, status = await run.io_bound(detection.auto_calibrate_hoop, vp)
+            except Exception as e:
+                calib_status.set_text(f'自动标定失败: {e}')
+                calib_dock_hint.set_text('自动标定失败，请手动框选篮筐')
+                ui.notify(f'自动标定失败: {e}', type='negative', position='top', timeout=3000)
+                return
+            calib_status.set_text(status)
+            if frame is not None and state.video_state.get('path') == vp:
+                preview_image.set_source(video_utils.frame_to_base64(frame))
+                _set_calib_mode(False)
+                _sync_calib_dock()
+                _show_right_pane('preview')
+                calib_dock_hint.set_text('自动标定完成：已显示篮筐位置')
+                ui.notify('自动标定完成：篮筐已锁定', type='positive',
+                          position='top', timeout=2200)
+            elif state.video_state.get('path') != vp:
+                calib_dock_hint.set_text('视频已切换，本次自动标定未生效')
+                ui.notify('视频已切换，本次自动标定未生效', type='warning',
+                          position='top', timeout=3000)
+            else:
+                calib_dock_hint.set_text('未检测到篮筐，请手动框选')
+                ui.notify(status or '未检测到篮筐，请手动框选', type='warning',
+                          position='top', timeout=3000)
+        finally:
+            _auto_calib_busy["on"] = False
+            try:
+                auto_calib_btn.set_text('自动标定')
+                auto_calib_btn.enable()
+            except Exception:
+                pass
 
 
     async def _poll_calib_rect():

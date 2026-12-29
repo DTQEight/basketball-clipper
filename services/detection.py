@@ -207,10 +207,13 @@ def auto_calibrate_hoop(video_path=None, start_frame=None):
         except Exception as e:
             return None, f"读取视频信息失败: {e}"
     sf = int(start_frame) if start_frame is not None else 0
+    _t0 = time.time()
+    log.info(f"[CALIB] 自动标定开始: {vp} frames={total} fps={fps}")
     located = hoop_locator.auto_locate_hoop(
         vp, start_frame=sf, end_frame=total, fps=fps, total=total,
         device=device, conf=hoop_locator.AUTO_HOOP_CONF)
     if not located:
+        log.warning(f"[CALIB] 自动标定失败：未检测到篮筐 ({vp})")
         return None, "未检测到篮筐，请手动点「框选篮筐」拖框标定"
     hoop_box = tuple(int(v) for v in located["hoop"])
     base_idx = int(located["baseline_idx"])
@@ -227,6 +230,8 @@ def auto_calibrate_hoop(video_path=None, start_frame=None):
     status = (f"自动标定完成：篮筐 ({hoop_box[0]},{hoop_box[1]})-"
               f"({hoop_box[2]},{hoop_box[3]}) | 基准帧 {base_idx} | "
               f"命中 {located.get('hits', 0)} 帧")
+    log.info(f"[CALIB] 自动标定完成: hoop={list(hoop_box)} baseline={base_idx} "
+             f"hits={located.get('hits', 0)} elapsed={time.time() - _t0:.1f}s")
     return cv2.cvtColor(out, cv2.COLOR_BGR2RGB), status
 
 
