@@ -48,12 +48,36 @@ class TestAggregateHoop:
         assert hoop_locator.aggregate_hoop_boxes(dets, min_hits=3) is None
 
 
+class TestNormalizeHoopBox:
+    def test_short_rim_box_expanded_to_include_net(self):
+        # 12.29-1st 实测模型框（只框篮圈）应补下沿到篮网口径
+        box = hoop_locator.normalize_hoop_box((1518, 163, 1627, 263))
+        assert box[0] == 1518 and box[1] == 163 and box[2] == 1627
+        assert box[3] == round(163 + (1627 - 1518) * hoop_locator.HOOP_MIN_ASPECT)
+
+    def test_tall_manual_box_kept_unchanged(self):
+        manual = (1517, 166, 1631, 297)
+        assert hoop_locator.normalize_hoop_box(manual) == manual
+
+
 class TestHoopTracker:
     def test_static_camera_no_event(self):
         tr = hoop_locator.HoopTracker(OLD)
         for i in range(5):
             assert tr.feed((131 + i, 80, 171 + i, 120), i) is None
         assert tr.pending is False
+        assert tr.moves == []
+
+    def test_box_height_semantic_difference_not_reanchor(self):
+        """人工框含整张篮网（较高），模型只框篮圈（较矮）→ 不算镜头漂移。"""
+        manual = (1517, 166, 1631, 297)
+        tr = hoop_locator.HoopTracker(manual, confirm_hits=2)
+        for i, det in enumerate([(1518, 163, 1627, 263),
+                                 (1517, 170, 1628, 267),
+                                 (1516, 165, 1626, 260)]):
+            assert tr.feed(det, i * 30) is None
+        assert tr.pending is False
+        assert tr.anchor_box == manual
         assert tr.moves == []
 
     def test_single_outlier_pending_then_resume(self):

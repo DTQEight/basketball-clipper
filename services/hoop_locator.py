@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """篮筐（hoop）自动定位与镜头漂移检测。
 
-模型：weights/hoop.pt（单类 0=hoop，口径与现有“篮筐+篮网”标定框一致）。
+模型：weights/hoop.pt（单类 0=hoop，部分场次只框篮圈，输出经 normalize_hoop_box
+规范为“篮筐+篮网”标定口径）。
 提供两类能力：
   1. 开局自动标定：抽帧检测 + 中位数聚合，没有人工框也能给出初始 hoop/baseline_idx；
   2. 检测中漂移跟踪：HoopTracker 根据抽帧检测框判断镜头是否平移/变焦，
@@ -32,8 +33,12 @@ def _get_root() -> Path:
 _ROOT = _get_root()
 DEFAULT_HOOP_WEIGHTS = _ROOT / "weights" / "hoop.pt"
 
-# 检测模型置信度：第四节回归中新旧位置约 0.6~0.75，取 0.45 留余量
-AUTO_HOOP_CONF = 0.45
+# 检测模型置信度：第四节回归中新旧位置约 0.6~0.75；部分较远/较暗场次约 0.38~0.5，
+# 取 0.35 留足余量（抽帧聚合 + 连续确认本身已过滤单帧误检）
+AUTO_HOOP_CONF = 0.35
+# 标定口径「篮筐+篮网」的最小高宽比：模型常只框住篮圈（实测高宽比约 0.9~1.0），
+# 而历史人工标定框中位为 1.11，低于该比例时把框底边向下补到篮网下沿。
+HOOP_MIN_ASPECT = 1.15
 AUTO_HOOP_IMGSZ = 640
 # 开局自动标定：抽帧数 / 时间跨度 / 最少命中帧数
 AUTO_HOOP_SAMPLES = 15
@@ -83,6 +88,25 @@ def _box_center(box):
     return ((box[0] + box[2]) / 2.0, (box[1] + box[3]) / 2.0)
 
 
+def normalize_hoop_box(box):
+    """把模型检测框规范成「篮筐+篮网」标定口径。
+
+    hoop 模型部分场次只框住篮圈（如 2026.12.29-1st 模型框高约 100px，
+    人工框含整张篮网高约 131px）；状态机与 YOLO 接受范围都以标定框下沿为
+    筐底，直接用短框会让球的下落轨迹/证明范围收窄导致漏检。保持顶边与
+    水平范围不变，把底边向下补足到 HOOP_MIN_ASPECT × 框宽。
+    """
+    b = _box4(box)
+    if b is None:
+        return None
+    x1, y1, x2, y2 = b
+    min_h = (x2 - x1) * HOOP_MIN_ASPECT
+    if (y2 - y1) < min_h:
+        y2 = y1 + min_h
+    return (int(round(x1)), int(round(y1)),
+            int(round(x2)), int(round(y2)))
+
+
 def box_center_dist(a, b):
     ax, ay = _box_center(a)
     bx, by = _box_center(b)
@@ -94,6 +118,30 @@ def box_scale_change(a, b):
     aw, ah = max(a[2] - a[0], 1e-6), max(a[3] - a[1], 1e-6)
     bw, bh = max(b[2] - b[0], 1e-6), max(b[3] - b[1], 1e-6)
     return max(abs(bw - aw) / aw, abs(bh - ah) / ah)
+
+
+def box_pose_shift(a, b):
+    """镜头平移距离：按「顶边 + 水平中心」比较。
+
+    只框篮圈时模型框底边通常比人工「篮筐+篮网」框高 20~35px；若用框中心比较，
+    会把这种上下延伸差异误判成镜头移动。篮筐顶边与水平中心不受篮网范围影响。
+    """
+    a, b = _box4(a), _box4(b)
+    if a is None or b is None:
+        return float("inf")
+    ax = (a[0] + a[2]) / 2.0
+    bx = (b[0] + b[2]) / 2.0
+    return math.hypot(ax - bx, a[1] - b[1])
+
+
+def box_width_change(a, b):
+    """框宽度相对变化率：篮圈宽度对应焦段/缩放变化，比高度稳定。"""
+    a, b = _box4(a), _box4(b)
+    if a is None or b is None:
+        return float("inf")
+    aw = max(a[2] - a[0], 1e-6)
+    bw = max(b[2] - b[0], 1e-6)
+    return abs(bw - aw) / aw
 
 
 def _median_box(boxes):
@@ -161,10 +209,10 @@ def detect_hoop(model, frame, conf=AUTO_HOOP_CONF, device="cuda:0",
         xyxy = boxes.xyxy.cpu().numpy()
         confs = boxes.conf.cpu().numpy()
         idx = int(confs.argmax())
-        b = _box4(xyxy[idx])
+        b = normalize_hoop_box(xyxy[idx])
         if b is None:
             return None
-        return (tuple(int(round(v)) for v in b), float(confs[idx]))
+        return (b, float(confs[idx]))
     except Exception as e:
         log.warning(f"[HOOP] 单帧检测失败: {e}")
         return None
@@ -267,8 +315,8 @@ class HoopTracker:
         self.moves = []
 
     def _same_pose(self, a, b, shift_mul=1.0, scale_mul=1.0):
-        return (box_center_dist(a, b) <= self.shift_px * shift_mul
-                and box_scale_change(a, b) <= self.scale_ratio * scale_mul)
+        return (box_pose_shift(a, b) <= self.shift_px * shift_mul
+                and box_width_change(a, b) <= self.scale_ratio * scale_mul)
 
     def feed(self, det_box, frame_idx=None):
         if det_box is None:
