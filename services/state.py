@@ -1034,6 +1034,40 @@ def clear_pending_labels(video_path=None):
             _pending_labels.pop(_pending_key(video_path), None)
 
 
+# 检测期间手动补录的进球：当前视频收尾 add_history 写完记录后再补写 manual_goals
+_pending_manual_goals = {}
+_pending_manual_goals_lock = threading.Lock()
+
+
+def queue_pending_manual_goal(video_path, ts):
+    """暂存一条检测期间手动补录的进球时间点。"""
+    if video_path is None or ts is None:
+        return
+    try:
+        key_ts = round(float(ts), 3)
+    except (TypeError, ValueError):
+        return
+    with _pending_manual_goals_lock:
+        buf = _pending_manual_goals.setdefault(_pending_key(video_path), set())
+        buf.add(key_ts)
+
+
+def take_pending_manual_goals(video_path):
+    """取走并清空该视频暂存的手动补录时间点（按时间排序）。"""
+    with _pending_manual_goals_lock:
+        got = _pending_manual_goals.pop(_pending_key(video_path), set())
+    return sorted(got)
+
+
+def clear_pending_manual_goals(video_path=None):
+    """丢弃暂存的手动补录（video_path=None 清空全部）。"""
+    with _pending_manual_goals_lock:
+        if video_path is None:
+            _pending_manual_goals.clear()
+        else:
+            _pending_manual_goals.pop(_pending_key(video_path), None)
+
+
 def _merge_manual_scope(old_list, new_set, manual_scope):
     """人工标签的「覆盖范围」合并：范围内以新值为准，范围外保留旧值。
 

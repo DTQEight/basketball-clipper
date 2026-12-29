@@ -1221,37 +1221,53 @@ def main_page():
         frame_slider.set_value(idx)
 
     async def _on_insert_goal():
-        if state.video_state.get("path") is None:
-            _set_status('请先加载视频', 'err')
-            return
-        # 补录写的是「当前加载的视频」（add_manual_goal 内部用 video_state.path），
-        # 而快照模式下卡片显示的是另一场的片段：两者不一致时必须拦下，
-        # 否则球会被写进别的视频的历史，界面上还看不到（以为补录失败）
-        _vp_snap = _cards_video["path"]
-        if _vp_snap is not None and _vp_snap != state.video_state.get("path"):
-            _set_status('当前查看的是其它场次的快照，请先在下拉框选中该视频再补录', 'err')
-            return
+        snap_vp = _cards_video["path"]
+        clips_override = None
+        goals_override = None
+        if snap_vp is not None:
+            # 批量快照模式：直接补录到当前查看的那场（历史已落盘，可安全写）
+            snap = state.batch_results.get(snap_vp)
+            if not snap:
+                _set_status('该视频没有可用的检测结果，无法补录', 'err')
+                return
+            vp_target = snap_vp
+            clips_override = snap["clips"]
+            goals_override = snap["goals"]
+        else:
+            vp_target = state.video_state.get("path")
+            if vp_target is None:
+                _set_status('请先加载视频', 'err')
+                return
         text = (insert_input.value or '').strip()
         if not text:
+            if vp_target != state.video_state.get("path"):
+                _set_status('当前查看的是其它场次的快照，请输入要补录的时间点', 'err')
+                return
             # 留空 = 用当前帧：看完画面直接补录，不用手算秒数
             fps = float(state.video_state.get('fps') or 30.0)
             text = f"{(int(state.video_state.get('current_frame') or 0) / max(fps, 1e-6)):.3f}"
-        token = _try_acquire('manual')
-        if not token:
+        # 批量/单视频检测进行中允许补录（与 √/×/得分一致，标注在收尾统一补写）；
+        # 其它任务（加载/集锦）仍走全局任务锁互斥。
+        _live_task = state.current_task() in ('detect', 'batch')
+        token = 0 if _live_task else _try_acquire('manual')
+        if not _live_task and not token:
             return
         from nicegui import run
         try:
-            ok, msg, ts = await run.io_bound(detection.add_manual_goal, text)
+            ok, msg, ts = await run.io_bound(
+                detection.add_manual_goal, text, video_path=vp_target,
+                clips_override=clips_override, goals_override=goals_override)
         except Exception as ex:
             ok, msg, ts = False, f"插入失败: {ex}", None
         finally:
-            state.release_task(token)   # 锁归本次操作：同步业务函数内部不释放
+            if token:
+                state.release_task(token)   # 锁归本次操作：同步业务函数内部不释放
         if ok:
             insert_input.set_value('')
             _refresh_result_cards()
             _sync_insert_row()   # 插入后仍要留在原处（不靠右栏模式控制）
             _set_status(msg, 'ok')
-            if ts is not None:
+            if ts is not None and vp_target == state.video_state.get("path"):
                 await _jump_to_ts(ts)
         else:
             _set_status(msg, 'err')

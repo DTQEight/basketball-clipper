@@ -804,25 +804,65 @@ def parse_ts(text):
     return round(total, 3)
 
 
-def _refresh_kept_indices():
-    """按当前 clips 的标记重算 kept_goal_indices（与 _sync_marks 同口径）。
+def _refresh_kept_indices(clips=None, kept=None):
+    """按当前 clips 的标记重算 kept 集合（与 _sync_marks 同口径）。
 
     有任一标记时只保留 √ 的索引；完全无标记时保持"全选"（导出不过滤，老行为）。
+    传入 clips/kept 时只更新该场次（如批量快照），不动全局 state。
     """
-    marks = [c.get("mark") for c in state.last_goal_clips]
+    if clips is None:
+        clips = state.last_goal_clips
+        marks = [c.get("mark") for c in clips]
+        n_keep = sum(1 for m in marks if m == "keep")
+        n_reject = sum(1 for m in marks if m == "reject")
+        state.set_kept({i for i, m in enumerate(marks) if m == "keep"}
+                       if (n_keep or n_reject)
+                       else set(range(len(clips))))
+        return
+    if kept is None:
+        return
+    marks = [c.get("mark") for c in clips]
     n_keep = sum(1 for m in marks if m == "keep")
     n_reject = sum(1 for m in marks if m == "reject")
-    state.set_kept({i for i, m in enumerate(marks) if m == "keep"}
-                   if (n_keep or n_reject)
-                   else set(range(len(state.last_goal_clips))))
+    new_kept = ({i for i, m in enumerate(marks) if m == "keep"}
+                if (n_keep or n_reject) else set(range(len(clips))))
+    kept.clear()
+    kept.update(new_kept)
 
 
-def add_manual_goal(ts, person=None, video_path=None):
+def _flush_pending_manual_goals(video_path):
+    """补写检测期间手动补录的进球（收尾 add_history 之后调用）。"""
+    ts_list = state.take_pending_manual_goals(video_path)
+    if not ts_list:
+        return 0
+    n_ok = 0
+    for t in ts_list:
+        try:
+            status, actual, msg = state.add_manual_goal(video_path, t)
+            if status == "exists":
+                # 与随后检测出的球重合：确保该时刻仍是 √（人工补录语义）
+                state.update_history_labels(
+                    video_path, kept_ts_list=[actual], deleted_ts_list=[],
+                    manual_scope=[actual])
+            if status in ("added", "exists"):
+                n_ok += 1
+        except Exception as e:
+            log.warning(f"[MANUAL] 检测期间手动补录补写失败 {t}s: {e}")
+    if n_ok:
+        log.info(f"[MANUAL] 已补写检测期间手动补录 {n_ok} 条")
+    if n_ok < len(ts_list):
+        log.warning(f"[MANUAL] 检测期间手动补录未全部写入（{n_ok}/{len(ts_list)}）")
+    return n_ok
+
+
+def add_manual_goal(ts, person=None, video_path=None,
+                    clips_override=None, goals_override=None):
     """人工插入一个进球时间点（补漏检）。ts 可以是秒数，也可以是 '4:16.5' 文本。
 
-    做四件事：① state 落盘（`manual_goals` + `labels.kept`，跨重检保留）；
-    ② 为它切一个预览片段（失败也保留候选，只在文案里说明）；③ 加进当前会话的
-    候选列表并按时间重排（卡片顺序 = 时间顺序）；④ 保持 last_goals 同步。
+    做四件事：① 落盘（`manual_goals` + `labels.kept`，跨重检保留；检测期间先暂存，
+    收尾补写）；② 为它切一个预览片段；③ 加进目标场次候选列表并按时间重排；
+    ④ 保持 goals 列表同步。
+    clips_override/goals_override 用于批量快照模式，不改全局 state。
     返回 (ok, msg, ts)。
     """
     if video_path is None:
@@ -833,17 +873,64 @@ def add_manual_goal(ts, person=None, video_path=None):
         round(float(ts), 3) if ts is not None else None)
     if sec is None:
         return False, f"时间点格式不对：{ts!r}（支持 256.5 或 4:16.5）", None
-    total = int(state.video_state.get("total") or 0)
-    fps = float(state.video_state.get("fps") or 30.0)
+    clips = clips_override if clips_override is not None else state.last_goal_clips
+    goals_list = goals_override if goals_override is not None else state.last_goals
+    # 检测运行中的当前视频：历史还没落盘（或即将被 add_history 覆盖），先暂存，
+    # 由 run_detect 收尾统一补写，避免“批量识别时无法插入补录”。
+    live_pending = (clips_override is None
+                    and state.current_task() in ("detect", "batch")
+                    and video_path == state.video_state.get("path"))
+    if clips_override is not None:
+        # 批量快照：video_state 可能正指向后台检测中的另一场，时长/帧率必须取快照视频自己的
+        total, fps = 0, 30.0
+        try:
+            rec = state.get_record(video_path) or {}
+            total = int(rec.get("video_total_frames") or 0)
+            fps = float(rec.get("video_fps") or fps)
+        except Exception:
+            pass
+        if total <= 0 or fps <= 0:
+            try:
+                _info = get_video_info(video_path)
+                total = int(_info["total"])
+                fps = float(_info["fps"])
+            except Exception:
+                total, fps = 0, 30.0
+    else:
+        total = int(state.video_state.get("total") or 0)
+        fps = float(state.video_state.get("fps") or 30.0)
     dur = (total / fps) if (total and fps) else None
     if dur is not None and sec > dur:
         return False, f"时间点 {sec:.1f}s 超出视频时长 {dur:.1f}s", None
 
-    status, actual, msg = state.add_manual_goal(video_path, sec, person=person)
-    if status == "error":
-        return False, msg or "插入失败", None
+    def _refresh_target_kept():
+        if clips_override is None:
+            _refresh_kept_indices()
+            return
+        snap = state.batch_results.get(video_path) if video_path else None
+        if snap is not None and snap.get("clips") is clips:
+            _refresh_kept_indices(clips, snap.get("kept"))
 
-    clips = state.last_goal_clips
+    if live_pending:
+        actual = round(float(sec), 3)
+        near = next((c for c in clips
+                     if abs(float(c.get("ts", -1)) - float(actual)) <= state.MANUAL_DEDUPE_SEC),
+                    None)
+        if near is not None:
+            near["mark"] = "keep"
+            near["mark_source"] = "manual"
+            near["source"] = near.get("source") or "manual"
+            state.queue_pending_label(video_path, near.get("ts", actual), mark="keep")
+            _refresh_target_kept()
+            return True, f"已在 {actual:.1f}s 有候选（已标 √，未重复添加）", float(actual)
+        state.queue_pending_manual_goal(video_path, actual)
+        status = "added"
+        msg = f"已插入进球 {actual:.1f}s（检测中，收尾写入历史）"
+    else:
+        status, actual, msg = state.add_manual_goal(video_path, sec, person=person)
+        if status == "error":
+            return False, msg or "插入失败", None
+
     # 已有候选（同一进球 / 时间戳重合）：直接标 √ 复用，不制造第二张卡片
     near = next((c for c in clips
                  if abs(float(c.get("ts", -1)) - float(actual)) <= state.MANUAL_DEDUPE_SEC),
@@ -852,11 +939,15 @@ def add_manual_goal(ts, person=None, video_path=None):
         near["mark"] = "keep"
         near["mark_source"] = "manual"
         near["source"] = near.get("source") or "manual"
-        _refresh_kept_indices()
+        if live_pending:
+            state.queue_pending_label(video_path, near.get("ts", actual), mark="keep")
+        _refresh_target_kept()
         return True, f"已在 {actual:.1f}s 有候选（已标 √，未重复添加）", float(actual)
 
     clip = {"ts": round(float(actual), 3), "path": None, "idx": len(clips),
             "mark": "keep", "mark_source": "manual", "source": "manual"}
+    if live_pending and person:
+        state.queue_pending_label(video_path, actual, mark="keep", person=person)
     try:
         made = _generate_preview_clips(video_path, [float(actual)], 0, total,
                                        fps, total, int(time.time()))
@@ -868,15 +959,17 @@ def add_manual_goal(ts, person=None, video_path=None):
     clips.sort(key=lambda c: float(c.get("ts", 0)))
     for i, c in enumerate(clips):
         c["idx"] = i
-    _refresh_kept_indices()
-    if isinstance(state.last_goals, list) \
+    _refresh_target_kept()
+    if isinstance(goals_list, list) \
             and not any(abs(float(g) - float(actual)) <= state.MANUAL_DEDUPE_SEC
-                        for g in state.last_goals):
-        state.last_goals.append(float(actual))
-        state.last_goals.sort()
+                        for g in goals_list):
+        goals_list.append(float(actual))
+        goals_list.sort()
     log.info(f"[MANUAL] 插入进球 {actual:.3f}s（预览 {'OK' if clip['path'] else '无'}）")
-    return True, (f"已插入进球 {actual:.1f}s"
-                  + ("" if clip["path"] else "（预览切片失败，卡片无预览）")), float(actual)
+    out_msg = msg if live_pending else f"已插入进球 {actual:.1f}s"
+    if not clip["path"]:
+        out_msg += "（预览切片失败，卡片无预览）"
+    return True, out_msg, float(actual)
 
 
 def remove_manual_goal(ts, video_path=None):
@@ -2098,7 +2191,9 @@ def run_detect(start_frame, end_frame, ball_conf, min_gap_sec,
         # ===== 检测期间点过的人工标注补写（P1 边跑边审）=====
         # 必须放在 add_history 之后（此前没有历史记录可写），且只覆盖暂存过的 ts
         _n_live = _flush_pending_labels(video_path)
-        if _n_live and any(c.get("mark") for c in state.last_goal_clips):
+        # 检测期间手动补录的进球：同样在 add_history 之后写入 manual_goals / kept
+        _n_manual = _flush_pending_manual_goals(video_path)
+        if (_n_live or _n_manual) and any(c.get("mark") for c in state.last_goal_clips):
             # 有 √/× 时 kept 索引要重算（导出集锦只取 √），否则收尾阶段被 clear
             # 过的 kept_goal_indices 会让集锦少球
             _refresh_kept_indices()

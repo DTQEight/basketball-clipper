@@ -176,3 +176,61 @@ class TestManualSourceMarking:
         clips = [{"ts": 100.0}]
         detection._mark_manual_sources(clips, V)
         assert "source" not in clips[0]
+
+
+# ==================== 批量识别中补录（检测中暂存 / 快照覆盖） ====================
+
+class TestAddDuringBatch:
+    def test_live_pending_without_history_flushes_after_add_history(self, tmp_path, monkeypatch):
+        """批量检测进行中：历史还没落盘也能补录，收尾 add_history 后写入 manual_goals。"""
+        monkeypatch.setattr(state, "HISTORY_DIR", str(tmp_path / "live"))
+        os.makedirs(state.HISTORY_DIR, exist_ok=True)
+        monkeypatch.setattr(state, "current_task", lambda: "batch")
+        monkeypatch.setattr(state, "video_state",
+                            {"path": V, "total": 30000, "fps": 30.0, "current_frame": 0})
+        monkeypatch.setattr(state, "last_goal_clips", [])
+        monkeypatch.setattr(state, "last_goals", [])
+        monkeypatch.setattr(state, "kept_goal_indices", set())
+        monkeypatch.setattr(detection, "_generate_preview_clips",
+                            lambda *a, **k: [])
+        state.clear_pending_manual_goals(V)
+        state.clear_pending_labels(V)
+
+        ok, msg, ts = detection.add_manual_goal("120.5", video_path=V)
+        assert ok and ts == pytest.approx(120.5)
+        assert "检测中" in msg
+        clips = state.last_goal_clips
+        assert len(clips) == 1 and clips[0]["source"] == "manual"
+        assert clips[0]["mark"] == "keep"
+        # 检测收尾前还没有历史记录
+        assert state.get_record(V) is None
+        # 模拟收尾 add_history 后补写
+        state.add_history(V, (0, 0, 10, 10), [100.0])
+        assert detection._flush_pending_manual_goals(V) == 1
+        rec = state.get_record(V)
+        assert rec["manual_goals"] == [120.5]
+        assert 120.5 in rec["labels"]["kept"]
+
+    def test_snapshot_override_does_not_touch_global(self, hist, monkeypatch):
+        """批量快照查看中补录：写入快照 clips/goals/kept，并落盘到该快照视频历史。"""
+        monkeypatch.setattr(state, "current_task", lambda: "batch")
+        monkeypatch.setattr(state, "video_state",
+                            {"path": "Y:/other/other.mp4", "total": 30000, "fps": 30.0,
+                             "current_frame": 0})
+        snap_clips, snap_goals, snap_kept = [], [], set()
+        monkeypatch.setattr(state, "batch_results", {V: {
+            "clips": snap_clips, "goals": snap_goals, "kept": snap_kept}})
+        monkeypatch.setattr(detection, "_generate_preview_clips",
+                            lambda *a, **k: [])
+        ok, msg, ts = detection.add_manual_goal(
+            "300.5", video_path=V, clips_override=snap_clips,
+            goals_override=snap_goals)
+        assert ok and ts == pytest.approx(300.5)
+        assert len(snap_clips) == 1
+        assert snap_clips[0]["source"] == "manual"
+        assert snap_clips[0]["mark"] == "keep"
+        assert snap_goals == [300.5]
+        assert 0 in snap_kept
+        rec = state.get_record(V)
+        assert rec["manual_goals"] == [300.5]
+        assert 300.5 in rec["labels"]["kept"]
