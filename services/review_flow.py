@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
 """审核流程的纯逻辑（与 UI 解耦，便于单测）。
 
-自动切换下一视频只判断两个条件（针对保留的进球片段）：
+自动切换下一视频的前提：当前视频已经审核完（没有未判定的待审片段），
+并在保留（keep）的进球上同时满足两个条件：
   1. 得分已全部确认：每个 keep 片段都有得分（>0）；
   2. 人物已全部确认：每个 keep 片段都有非空人物归属。
-只标了得分、只标了人物，都不切换；两个条件同时满足才切换。
-未标记的待审片段和已判 × 的误报不作为阻塞条件。
+只标了得分、只标了人物，或还有片段没审核，都不切换。
 """
 from __future__ import annotations
 
@@ -18,9 +18,12 @@ def clip_points(clip):
 
 
 def is_video_review_complete(clips):
-    """两个条件同时满足才返回 True：保留进球得分齐全 + 人物齐全。"""
+    """整场审核完成返回 True：无待审片段 + 保留进球得分齐全 + 人物齐全。"""
     clips = list(clips or [])
     if not clips:
+        return False
+    # 还有未判定的待审片段 → 本场未审核完，不能自动切走
+    if any(c.get("mark") not in ("keep", "reject") for c in clips):
         return False
     kept = [c for c in clips if c.get("mark") == "keep"]
     if not kept:

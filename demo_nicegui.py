@@ -2823,9 +2823,9 @@ def main_page():
         return review_flow.next_batch_video(current, files, available=avail)
 
     async def _maybe_auto_advance_video(video_path):
-        """当前视频同时满足「得分全部确认」和「人物全部确认」后切下一个视频。
+        """当前视频审核完，且保留进球的得分、人物两个条件都齐全后切下一个视频。
 
-        只标了得分、只标了人物，都不切换。
+        只标了得分、只标了人物、或还有待审片段，都不切换。
         """
         if _auto_switch["busy"] or _batch_loading:
             return False
